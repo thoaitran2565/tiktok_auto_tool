@@ -1,10 +1,11 @@
 import os
 import random
 import threading
-from typing import Dict, List, Any, Optional, Tuple
+from typing import Dict, List, Any, Optional, Set, Tuple
 
 from services.config_service import ConfigService
 from services.scanner_service import ScannerService
+from services.image_bookmark_service import ImageBookmarkService
 from services.progress_manager import progress_manager
 from services.telemetry_manager import telemetry_manager
 
@@ -21,6 +22,35 @@ class QueueService:
         'video_folder': '',
         'queue': []
     }
+
+    @classmethod
+    def _get_active_assigned_unlocked(
+        cls,
+        queue: List[Dict[str, Any]],
+        exclude_item_id: Optional[int] = None
+    ) -> Set[str]:
+        """Collects filenames currently assigned to non-completed queue items."""
+        assigned: Set[str] = set()
+        for item in queue:
+            if item.get('status') == 'Hoàn thành' or item.get('is_locked'):
+                continue
+            if exclude_item_id is not None and item.get('id') == exclude_item_id:
+                continue
+            img_name = item.get('image_name')
+            if img_name:
+                assigned.add(img_name)
+            for name in item.get('image_list', []) or []:
+                if name:
+                    assigned.add(name)
+        return assigned
+
+    @classmethod
+    def get_active_assigned_images(cls, exclude_item_id: Optional[int] = None) -> Set[str]:
+        with cls._lock:
+            return cls._get_active_assigned_unlocked(
+                cls._session_data.get('queue', []),
+                exclude_item_id=exclude_item_id
+            )
 
     @classmethod
     def set_session_folders(cls, img_folder: str, vid_folder: str) -> None:
@@ -54,8 +84,8 @@ class QueueService:
     @classmethod
     def init_queue_from_folders(cls, img_folder: str, vid_folder: str) -> Tuple[bool, Optional[str], Dict[str, Any]]:
         """
-        Validates directories, gathers lazy sample images and video files,
-        and initializes the render queue with instantaneous heuristics.
+        Validates directories, enumerates all valid images excluding previously bookmarked ones,
+        samples uniformly without duplicates across queue items, and handles exhaustion gracefully.
         """
         img_folder = img_folder.strip()
         vid_folder = vid_folder.strip()
@@ -66,30 +96,59 @@ class QueueService:
         # Persist to config.json
         ConfigService.save_config(img_folder, vid_folder)
 
-        # Lazy image scanning (<1ms)
-        sample_images = ScannerService.scan_sample_images(img_folder, limit=60)
-        if not sample_images:
+        # Full directory enumeration via os.scandir (<20ms even for 25k+ files)
+        all_images = ScannerService.scan_all_images(img_folder)
+        if not all_images:
             return False, 'Thư mục ảnh không chứa file ảnh hợp lệ nào!', {}
+
+        used_set = ImageBookmarkService.get_used_images(img_folder)
+        unused_pool = [img for img in all_images if img not in used_set]
+        stats = ImageBookmarkService.get_stats(img_folder, all_images=all_images)
+
+        if not unused_pool:
+            return False, (
+                f"Kho ảnh đã sử dụng hết toàn bộ {stats['total_images']} ảnh chưa từng chọn! "
+                "Vui lòng bấm 'Reset lịch sử ảnh' hoặc thêm ảnh mới vào thư mục."
+            ), {'exhausted': True, 'bookmark_stats': stats}
 
         # Fast video enumeration (<5ms)
         videos = ScannerService.scan_videos(vid_folder)
         if not videos:
             return False, 'Thư mục video không chứa file video nào!', {}
 
+        random.shuffle(unused_pool)
+
         queue = []
+        assigned_active: Set[str] = set()
+        exhausted_count = 0
+
         for idx, (v_name, v_path, v_size) in enumerate(videos):
-            rand_image = random.choice(sample_images)
             size_mb = round(v_size / (1024 * 1024), 2)
             fast_dur_s = ScannerService.estimate_fast_duration(v_size)
+
+            if idx < len(unused_pool):
+                chosen_img = unused_pool[idx]
+                img_path = os.path.join(img_folder, chosen_img)
+                item_status = 'Chờ render'
+                image_exhausted = False
+                assigned_active.add(chosen_img)
+            else:
+                chosen_img = ''
+                img_path = ''
+                item_status = 'Chờ ảnh mới'
+                image_exhausted = True
+                exhausted_count += 1
+
             queue.append({
                 'id': idx,
                 'video_path': v_path,
                 'video_name': v_name,
                 'duration_s': fast_dur_s,
                 'size_mb': size_mb,
-                'image_path': os.path.join(img_folder, rand_image),
-                'image_name': rand_image,
-                'status': 'Chờ render',
+                'image_path': img_path,
+                'image_name': chosen_img,
+                'status': item_status,
+                'image_exhausted': image_exhausted,
                 'output_file': '',
                 'output_folder': 'outputs',
                 'has_lyrics': True,
@@ -104,51 +163,84 @@ class QueueService:
             cls._session_data['video_folder'] = vid_folder
             cls._session_data['queue'] = queue
 
+        # Preview carousel shows up to 60 uniformly sampled unused images
+        preview_samples = unused_pool[:60]
+        updated_stats = ImageBookmarkService.get_stats(
+            img_folder,
+            all_images=all_images,
+            active_exclude=assigned_active
+        )
         serialized = cls.serialize_queue_for_client(queue)
         return True, None, {
             'image_folder': img_folder,
             'video_folder': vid_folder,
-            'available_images': sample_images,
-            'queue': serialized
+            'available_images': preview_samples,
+            'queue': serialized,
+            'bookmark_stats': updated_stats,
+            'exhausted_warning': exhausted_count > 0,
+            'exhausted_item_count': exhausted_count
         }
 
     @classmethod
     def refresh_queue_state(cls) -> Tuple[bool, Optional[str], Dict[str, Any]]:
         """
         Non-destructively synchronizes queue with active directory contents.
-        Preserves in-progress, completed, and locked items, appends new videos,
-        and returns active render item id without disrupting jobs.
+        Preserves in-progress, completed, and locked items, appends new videos
+        using strictly unused & non-duplicate images, and returns updated bookmark stats.
         """
         img_folder, vid_folder = cls.get_session_folders()
 
         if not img_folder or not vid_folder or not os.path.isdir(img_folder) or not os.path.isdir(vid_folder):
             return False, 'Thư mục chưa được thiết lập hoặc không còn tồn tại!', {}
 
-        sample_images = ScannerService.scan_sample_images(img_folder, limit=60)
+        all_images = ScannerService.scan_all_images(img_folder)
+        used_set = ImageBookmarkService.get_used_images(img_folder)
         current_videos = ScannerService.scan_videos(vid_folder)
 
         with cls._lock:
             existing_queue = cls._session_data.get('queue', [])
             existing_paths = {item['video_path']: item for item in existing_queue}
+            active_assigned = cls._get_active_assigned_unlocked(existing_queue)
+
+            blocked = used_set | active_assigned
+            unused_pool = [img for img in all_images if img not in blocked]
+            random.shuffle(unused_pool)
 
             new_items_added = 0
+            exhausted_added = 0
+            pool_idx = 0
             max_id = max([item['id'] for item in existing_queue], default=-1)
 
             for v_name, v_path, v_size in current_videos:
                 if v_path not in existing_paths:
                     max_id += 1
-                    rand_image = random.choice(sample_images) if sample_images else ''
                     size_mb = round(v_size / (1024 * 1024), 2)
                     fast_dur_s = ScannerService.estimate_fast_duration(v_size)
+
+                    if pool_idx < len(unused_pool):
+                        chosen_img = unused_pool[pool_idx]
+                        pool_idx += 1
+                        img_path = os.path.join(img_folder, chosen_img)
+                        item_status = 'Chờ render'
+                        image_exhausted = False
+                        active_assigned.add(chosen_img)
+                    else:
+                        chosen_img = ''
+                        img_path = ''
+                        item_status = 'Chờ ảnh mới'
+                        image_exhausted = True
+                        exhausted_added += 1
+
                     new_item = {
                         'id': max_id,
                         'video_path': v_path,
                         'video_name': v_name,
                         'duration_s': fast_dur_s,
                         'size_mb': size_mb,
-                        'image_path': os.path.join(img_folder, rand_image) if rand_image else '',
-                        'image_name': rand_image,
-                        'status': 'Chờ render',
+                        'image_path': img_path,
+                        'image_name': chosen_img,
+                        'status': item_status,
+                        'image_exhausted': image_exhausted,
                         'output_file': '',
                         'output_folder': 'outputs',
                         'has_lyrics': True,
@@ -162,6 +254,7 @@ class QueueService:
 
             cls._session_data['queue'] = existing_queue
             snapshot = list(existing_queue)
+            any_exhausted = any(item.get('image_exhausted') for item in existing_queue if item.get('status') != 'Hoàn thành')
 
         # Detect active rendering item
         all_prog = progress_manager.get_all_progress()
@@ -171,13 +264,67 @@ class QueueService:
                 active_item_id = v.get('item_id')
                 break
 
+        unused_for_preview = [img for img in all_images if img not in used_set]
+        preview_samples = random.sample(unused_for_preview, min(60, len(unused_for_preview))) if unused_for_preview else []
+        stats = ImageBookmarkService.get_stats(img_folder, all_images=all_images, active_exclude=active_assigned)
+
         return True, None, {
             'image_folder': img_folder,
             'video_folder': vid_folder,
             'queue': cls.serialize_queue_for_client(snapshot),
-            'available_images': sample_images,
+            'available_images': preview_samples,
             'new_items_added': new_items_added,
-            'active_item_id': active_item_id
+            'active_item_id': active_item_id,
+            'bookmark_stats': stats,
+            'exhausted_warning': any_exhausted or exhausted_added > 0
+        }
+
+    @classmethod
+    def reassign_exhausted_items(cls, img_folder: Optional[str] = None) -> Dict[str, Any]:
+        """
+        After a bookmark reset or new images added, assigns distinct unused random images
+        to any queued items currently waiting due to `image_exhausted`.
+        """
+        sess_img_folder, _ = cls.get_session_folders()
+        target_folder = (img_folder or sess_img_folder or '').strip()
+        if not target_folder or not os.path.isdir(target_folder):
+            return {'reassigned_count': 0}
+
+        all_images = ScannerService.scan_all_images(target_folder)
+        used_set = ImageBookmarkService.get_used_images(target_folder)
+
+        with cls._lock:
+            queue = cls._session_data.get('queue', [])
+            active_assigned = cls._get_active_assigned_unlocked(queue)
+            unused_pool = [img for img in all_images if img not in (used_set | active_assigned)]
+            random.shuffle(unused_pool)
+
+            idx = 0
+            reassigned = 0
+            for item in queue:
+                if item.get('status') == 'Chờ ảnh mới' or item.get('image_exhausted'):
+                    if idx < len(unused_pool):
+                        chosen = unused_pool[idx]
+                        idx += 1
+                        item['image_name'] = chosen
+                        item['image_path'] = os.path.join(target_folder, chosen)
+                        item['image_exhausted'] = False
+                        item['status'] = 'Chờ render'
+                        active_assigned.add(chosen)
+                        reassigned += 1
+
+            snapshot = list(queue)
+
+        stats = ImageBookmarkService.get_stats(target_folder, all_images=all_images, active_exclude=active_assigned)
+        preview_samples = random.sample(
+            [img for img in all_images if img not in used_set],
+            min(60, len([img for img in all_images if img not in used_set]))
+        ) if all_images else []
+        return {
+            'reassigned_count': reassigned,
+            'queue': cls.serialize_queue_for_client(snapshot),
+            'available_images': preview_samples,
+            'bookmark_stats': stats
         }
 
     @classmethod
@@ -204,16 +351,26 @@ class QueueService:
                         if os.path.exists(new_image_path):
                             item['image_path'] = new_image_path
                             item['image_name'] = image_name
+                            item['image_exhausted'] = False
+                            if item.get('status') == 'Chờ ảnh mới':
+                                item['status'] = 'Chờ render'
 
                     if is_multi_image is not None:
                         item['is_multi_image'] = bool(is_multi_image)
                         if item['is_multi_image'] and not item.get('image_list'):
                             cnt = item.get('image_count', 10)
-                            sampled = ScannerService.get_random_images_batch(img_folder, count=cnt)
+                            active_excl = cls._get_active_assigned_unlocked(cls._session_data.get('queue', []), exclude_item_id=item_id)
+                            sampled, avail = ScannerService.get_random_images_batch_with_info(img_folder, count=cnt, exclude=list(active_excl))
+                            if len(sampled) < cnt:
+                                item['is_multi_image'] = False
+                                return False, f"Không đủ ảnh chưa dùng! Hiện chỉ còn {avail} ảnh mới (cần {cnt} ảnh)."
                             item['image_list'] = sampled
                             if sampled:
                                 item['image_name'] = sampled[0]
                                 item['image_path'] = os.path.join(img_folder, sampled[0])
+                                item['image_exhausted'] = False
+                                if item.get('status') == 'Chờ ảnh mới':
+                                    item['status'] = 'Chờ render'
 
                     if image_count is not None:
                         item['image_count'] = max(2, min(50, int(image_count)))
@@ -236,30 +393,42 @@ class QueueService:
     def toggle_multi_image(cls, item_id: int, enabled: bool) -> Tuple[bool, Optional[str], Dict[str, Any]]:
         """
         Toggles multi-image mode for an item. If enabling and image_list is empty,
-        samples 10 random images automatically.
+        samples unused random images automatically excluding bookmarked and active queue items.
         """
         img_folder, _ = cls.get_session_folders()
         if not img_folder:
             return False, 'Chưa cấu hình thư mục ảnh!', {}
 
         with cls._lock:
-            for item in cls._session_data.get('queue', []):
+            queue = cls._session_data.get('queue', [])
+            for item in queue:
                 if item.get('id') == item_id:
-                    item['is_multi_image'] = bool(enabled)
-                    if item['is_multi_image']:
+                    if bool(enabled):
                         cnt = item.get('image_count', 10)
                         curr_list = item.get('image_list', [])
                         if not curr_list or len(curr_list) < cnt:
-                            sampled = ScannerService.get_random_images_batch(img_folder, count=cnt)
+                            active_excl = cls._get_active_assigned_unlocked(queue, exclude_item_id=item_id)
+                            sampled, avail = ScannerService.get_random_images_batch_with_info(
+                                img_folder, count=cnt, exclude=list(active_excl)
+                            )
+                            if len(sampled) < cnt:
+                                return False, (
+                                    f"Không đủ ảnh chưa sử dụng cho slideshow! Hiện chỉ còn {avail} ảnh mới (cần {cnt} ảnh). "
+                                    "Vui lòng Reset lịch sử ảnh hoặc thêm ảnh mới."
+                                ), {'exhausted': True, 'available_unused': avail}
                             item['image_list'] = sampled
-                            if sampled:
-                                item['image_name'] = sampled[0]
-                                item['image_path'] = os.path.join(img_folder, sampled[0])
+                            item['image_name'] = sampled[0]
+                            item['image_path'] = os.path.join(img_folder, sampled[0])
+                            item['image_exhausted'] = False
+                            if item.get('status') == 'Chờ ảnh mới':
+                                item['status'] = 'Chờ render'
+                    item['is_multi_image'] = bool(enabled)
                     item_dict = {
                         'id': item_id,
                         'is_multi_image': item['is_multi_image'],
                         'image_count': item.get('image_count', 10),
-                        'image_list': item.get('image_list', [])
+                        'image_list': item.get('image_list', []),
+                        'image_name': item.get('image_name', '')
                     }
                     from services.render_pipeline import render_pipeline
                     render_pipeline.clear_prefetch(item_id)
@@ -275,8 +444,8 @@ class QueueService:
     @classmethod
     def update_multi_image_count(cls, item_id: int, count: int) -> Tuple[bool, Optional[str], Dict[str, Any]]:
         """
-        Updates the image count for an item, sampling new random images if increasing,
-        or trimming list if decreasing.
+        Updates the image count for an item, sampling new unused random images if increasing,
+        or trimming list if decreasing. Refuses to pad with already-used images.
         """
         img_folder, _ = cls.get_session_folders()
         if not img_folder:
@@ -285,22 +454,32 @@ class QueueService:
         target_count = max(2, min(50, int(count)))
 
         with cls._lock:
-            for item in cls._session_data.get('queue', []):
+            queue = cls._session_data.get('queue', [])
+            for item in queue:
                 if item.get('id') == item_id:
-                    item['image_count'] = target_count
                     curr_list = list(item.get('image_list', []))
 
                     if len(curr_list) < target_count:
                         diff = target_count - len(curr_list)
-                        more = ScannerService.get_random_images_batch(img_folder, count=diff, exclude=curr_list)
+                        active_excl = cls._get_active_assigned_unlocked(queue, exclude_item_id=item_id) | set(curr_list)
+                        more, avail = ScannerService.get_random_images_batch_with_info(
+                            img_folder, count=diff, exclude=list(active_excl)
+                        )
+                        if len(more) < diff:
+                            return False, (
+                                f"Không đủ ảnh chưa dùng để tăng thêm {diff} ảnh! Chỉ còn {avail} ảnh mới. "
+                                "Vui lòng Reset lịch sử ảnh hoặc thêm ảnh."
+                            ), {'exhausted': True, 'available_unused': avail}
                         curr_list.extend(more)
                     elif len(curr_list) > target_count:
                         curr_list = curr_list[:target_count]
 
+                    item['image_count'] = target_count
                     item['image_list'] = curr_list
                     if curr_list:
                         item['image_name'] = curr_list[0]
                         item['image_path'] = os.path.join(img_folder, curr_list[0])
+                        item['image_exhausted'] = False
 
                     item_dict = {
                         'id': item_id,
@@ -339,6 +518,9 @@ class QueueService:
                     item['image_count'] = len(valid_list)
                     item['image_name'] = valid_list[0]
                     item['image_path'] = os.path.join(img_folder, valid_list[0])
+                    item['image_exhausted'] = False
+                    if item.get('status') == 'Chờ ảnh mới':
+                        item['status'] = 'Chờ render'
                     item_dict = {
                         'id': item_id,
                         'is_multi_image': True,
@@ -359,22 +541,33 @@ class QueueService:
     @classmethod
     def reroll_multi_images(cls, item_id: int) -> Tuple[bool, Optional[str], Dict[str, Any]]:
         """
-        Resamples a brand-new random batch of images for the specified item.
+        Resamples a brand-new random batch of unused images for the specified item,
+        excluding bookmarked images and images used by other active queue items.
         """
         img_folder, _ = cls.get_session_folders()
         if not img_folder:
             return False, 'Chưa cấu hình thư mục ảnh!', {}
 
         with cls._lock:
-            for item in cls._session_data.get('queue', []):
+            queue = cls._session_data.get('queue', [])
+            for item in queue:
                 if item.get('id') == item_id:
                     cnt = item.get('image_count', 10)
-                    fresh = ScannerService.get_random_images_batch(img_folder, count=cnt)
-                    if not fresh:
-                        return False, 'Không đủ ảnh trong thư mục để bốc ngẫu nhiên!', {}
+                    active_excl = cls._get_active_assigned_unlocked(queue, exclude_item_id=item_id)
+                    fresh, avail = ScannerService.get_random_images_batch_with_info(
+                        img_folder, count=cnt, exclude=list(active_excl)
+                    )
+                    if len(fresh) < cnt:
+                        return False, (
+                            f"Không đủ ảnh chưa dùng trong thư mục để bốc ngẫu nhiên! "
+                            f"Chỉ còn {avail} ảnh mới (cần {cnt} ảnh)."
+                        ), {'exhausted': True, 'available_unused': avail}
                     item['image_list'] = fresh
                     item['image_name'] = fresh[0]
                     item['image_path'] = os.path.join(img_folder, fresh[0])
+                    item['image_exhausted'] = False
+                    if item.get('status') == 'Chờ ảnh mới':
+                        item['status'] = 'Chờ render'
                     item_dict = {
                         'id': item_id,
                         'is_multi_image': True,
@@ -498,6 +691,7 @@ class QueueService:
             'size_mb': item.get('size_mb', 0.0),
             'image_name': item.get('image_name', ''),
             'status': item.get('status', 'Chờ render'),
+            'image_exhausted': item.get('image_exhausted', False),
             'output_file': item.get('output_file', ''),
             'output_folder': item.get('output_folder', 'outputs'),
             'has_lyrics': item.get('has_lyrics', True),

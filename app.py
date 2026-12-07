@@ -8,6 +8,7 @@ from extract_lyrics import extract_raw_lyrics, clean_lyrics_with_ai, get_first_l
 
 from services.config_service import ConfigService
 from services.scanner_service import ScannerService
+from services.image_bookmark_service import ImageBookmarkService
 from services.queue_service import QueueService
 from services.progress_manager import progress_manager
 from services.telemetry_manager import telemetry_manager
@@ -189,7 +190,7 @@ def load_folders():
 
     success, error_msg, payload = QueueService.init_queue_from_folders(img_folder, vid_folder)
     if not success:
-        return jsonify({'success': False, 'error': error_msg}), 400
+        return jsonify({'success': False, 'error': error_msg, **(payload or {})}), 400
 
     return jsonify({'success': True, **payload})
 
@@ -258,7 +259,7 @@ def toggle_multi_image():
     enabled = bool(data.get('enabled', data.get('is_multi_image', False)))
     success, error_msg, payload = QueueService.toggle_multi_image(item_id, enabled)
     if not success:
-        return jsonify({'success': False, 'error': error_msg}), 400
+        return jsonify({'success': False, 'error': error_msg, **(payload or {})}), 400
     return jsonify({'success': True, **payload})
 
 
@@ -274,7 +275,7 @@ def update_multi_count():
         count = int(data.get('count', 10))
     success, error_msg, payload = QueueService.update_multi_image_count(item_id, count)
     if not success:
-        return jsonify({'success': False, 'error': error_msg}), 400
+        return jsonify({'success': False, 'error': error_msg, **(payload or {})}), 400
     return jsonify({'success': True, **payload})
 
 
@@ -284,7 +285,7 @@ def reroll_multi_images():
     item_id = data.get('id')
     success, error_msg, payload = QueueService.reroll_multi_images(item_id)
     if not success:
-        return jsonify({'success': False, 'error': error_msg}), 400
+        return jsonify({'success': False, 'error': error_msg, **(payload or {})}), 400
     return jsonify({'success': True, **payload})
 
 
@@ -293,6 +294,7 @@ def get_random_images_batch():
     data = request.json or {}
     count = int(data.get('count', 10))
     exclude = data.get('exclude', [])
+    item_id = data.get('item_id')
 
     img_folder, _ = QueueService.get_session_folders()
     if not img_folder:
@@ -301,12 +303,24 @@ def get_random_images_batch():
     if not img_folder or not os.path.isdir(img_folder):
         return jsonify({'success': False, 'error': 'Chưa chọn thư mục ảnh hợp lệ!'}), 400
 
-    images = ScannerService.get_random_images_batch(img_folder, count=count, exclude=exclude)
+    active_excl = QueueService.get_active_assigned_images(exclude_item_id=item_id)
+    combined_exclude = list(set(exclude or []) | active_excl)
+    images, avail = ScannerService.get_random_images_batch_with_info(img_folder, count=count, exclude=combined_exclude)
+    if len(images) < count:
+        return jsonify({
+            'success': False,
+            'exhausted': True,
+            'available_unused': avail,
+            'error': f"Không đủ ảnh chưa sử dụng! Hiện chỉ còn {avail} ảnh mới (cần {count} ảnh). Vui lòng Reset lịch sử ảnh hoặc thêm ảnh mới."
+        }), 400
     return jsonify({'success': True, 'images': images})
 
 
 @app.route('/api/random-image', methods=['GET'])
 def get_random_image():
+    item_id = request.args.get('item_id', type=int)
+    extra_exclude = request.args.get('exclude', '').strip()
+
     img_folder, _ = QueueService.get_session_folders()
     if not img_folder:
         img_folder, _ = ConfigService.get_configured_folders()
@@ -314,11 +328,71 @@ def get_random_image():
     if not img_folder or not os.path.isdir(img_folder):
         return jsonify({'success': False, 'error': 'Chưa chọn thư mục ảnh hợp lệ!'}), 400
 
-    chosen = ScannerService.get_random_image(img_folder)
+    active_excl = QueueService.get_active_assigned_images(exclude_item_id=item_id)
+    if extra_exclude:
+        active_excl.add(extra_exclude)
+
+    chosen = ScannerService.get_random_image(img_folder, exclude=list(active_excl))
     if not chosen:
-        return jsonify({'success': False, 'error': 'Thư mục không có ảnh hợp lệ!'}), 400
+        return jsonify({
+            'success': False,
+            'exhausted': True,
+            'error': 'Đã dùng hết ảnh chưa từng chọn trong thư mục (hoặc ảnh mới đều đã gán trong hàng đợi)! Vui lòng Reset lịch sử ảnh hoặc thêm ảnh mới.'
+        }), 400
 
     return jsonify({'success': True, 'image_name': chosen})
+
+
+@app.route('/api/image-bookmark-stats', methods=['GET'])
+def get_image_bookmark_stats():
+    req_folder = request.args.get('image_folder', '').strip()
+    sess_folder, _ = QueueService.get_session_folders()
+    cfg_folder, _ = ConfigService.get_configured_folders()
+    img_folder = req_folder or sess_folder or cfg_folder
+
+    if not img_folder or not os.path.isdir(img_folder):
+        return jsonify({
+            'success': True,
+            'stats': {
+                'image_folder': img_folder,
+                'total_images': 0,
+                'used_count': 0,
+                'active_queued_count': 0,
+                'remaining_count': 0,
+                'unassigned_remaining_count': 0,
+                'cycle_count': 1,
+                'is_exhausted': False
+            }
+        })
+
+    active_excl = QueueService.get_active_assigned_images()
+    stats = ImageBookmarkService.get_stats(img_folder, active_exclude=active_excl)
+    return jsonify({'success': True, 'stats': stats})
+
+
+@app.route('/api/reset-image-bookmarks', methods=['POST'])
+def reset_image_bookmarks():
+    data = request.json or {}
+    req_folder = (data.get('image_folder') or '').strip()
+    sess_folder, _ = QueueService.get_session_folders()
+    cfg_folder, _ = ConfigService.get_configured_folders()
+    img_folder = req_folder or sess_folder or cfg_folder
+
+    if not img_folder or not os.path.isdir(img_folder):
+        return jsonify({'success': False, 'error': 'Thư mục ảnh không hợp lệ hoặc chưa được cấu hình!'}), 400
+
+    stats = ImageBookmarkService.reset_folder(img_folder)
+    reassign_info = QueueService.reassign_exhausted_items(img_folder)
+    final_stats = reassign_info.get('bookmark_stats', stats)
+
+    return jsonify({
+        'success': True,
+        'message': f"Đã reset lịch sử ảnh! Bắt đầu chu kỳ #{final_stats['cycle_count']} với {final_stats['total_images']} ảnh.",
+        'stats': final_stats,
+        'reassigned_count': reassign_info.get('reassigned_count', 0),
+        'queue': reassign_info.get('queue', []),
+        'available_images': reassign_info.get('available_images', [])
+    })
 
 
 @app.route('/api/render-single', methods=['POST'])
@@ -336,6 +410,22 @@ def render_single():
     if not os.path.exists(vid_path):
         return jsonify({'success': False, 'error': 'Video nguồn không còn tồn tại!'}), 400
 
+    is_multi = bool(target_item.get('is_multi_image'))
+    img_list = target_item.get('image_list', [])
+    img_folder, _ = QueueService.get_session_folders()
+    if not img_folder:
+        img_folder, _ = ConfigService.get_configured_folders()
+    multi_paths = []
+    if is_multi and img_list and img_folder:
+        multi_paths = [os.path.join(img_folder, img) for img in img_list if os.path.exists(os.path.join(img_folder, img))]
+
+    if target_item.get('image_exhausted') or (not is_multi and (not img_path or not os.path.exists(img_path))) or (is_multi and len(multi_paths) < 2):
+        return jsonify({
+            'success': False,
+            'exhausted': True,
+            'error': 'Kho ảnh đã hết ảnh chưa từng chọn cho video này! Vui lòng Reset lịch sử ảnh hoặc thêm ảnh mới vào thư mục.'
+        }), 400
+
     # Đo thời lượng thực tế tức thì trước khi render
     dur_s = target_item.get('duration_s')
     if not dur_s or dur_s <= 0:
@@ -349,15 +439,6 @@ def render_single():
     # Khởi tạo theo dõi tiến độ
     progress_manager.init_item(item_id, target_item['video_name'], initial_estimate)
     target_item['status'] = 'Đang render'
-
-    is_multi = bool(target_item.get('is_multi_image'))
-    img_list = target_item.get('image_list', [])
-    img_folder, _ = QueueService.get_session_folders()
-    if not img_folder:
-        img_folder, _ = ConfigService.get_configured_folders()
-    multi_paths = []
-    if is_multi and img_list and img_folder:
-        multi_paths = [os.path.join(img_folder, img) for img in img_list if os.path.exists(os.path.join(img_folder, img))]
 
     # Kích hoạt tiến trình nạp trước không đồng bộ cho video tiếp theo trong hàng đợi
     try:
@@ -381,13 +462,22 @@ def render_single():
         target_item['has_lyrics'] = result.get('has_lyrics', True)
         folder = target_item['output_folder']
         video_url = f"/{folder}/{result.get('output_file')}"
+
+        updated_stats = {}
+        if img_folder and os.path.isdir(img_folder):
+            updated_stats = ImageBookmarkService.get_stats(
+                img_folder,
+                active_exclude=QueueService.get_active_assigned_images()
+            )
+
         return jsonify({
             'success': True,
             'output_file': result.get('output_file'),
             'output_folder': folder,
             'has_lyrics': target_item['has_lyrics'],
             'video_url': video_url,
-            'is_locked': True
+            'is_locked': True,
+            'bookmark_stats': updated_stats
         })
     else:
         target_item['status'] = 'Lỗi'

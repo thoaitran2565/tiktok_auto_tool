@@ -15,6 +15,7 @@ from services.progress_manager import progress_manager
 from services.telemetry_manager import telemetry_manager
 from services.slideshow_service import SlideshowService
 from services.ffmpeg_encoder import FFmpegEncoderService
+from services.image_bookmark_service import ImageBookmarkService
 
 VIDEOS_DB_FILE = 'videos_db.json'
 
@@ -721,6 +722,18 @@ class RenderPipeline:
 
             if not os.path.exists(output_path) or os.path.getsize(output_path) == 0:
                 raise RuntimeError("File video đầu ra không được tạo thành công hoặc bị rỗng!")
+
+            # Persist rendered image(s) into persistent bookmark file strictly upon render success
+            try:
+                if is_multi_image and image_paths and len(image_paths) >= 2:
+                    img_dir = os.path.dirname(image_paths[0])
+                    used_names = [os.path.basename(p) for p in image_paths if p]
+                    ImageBookmarkService.mark_used(img_dir, used_names)
+                elif image_path:
+                    img_dir = os.path.dirname(image_path)
+                    ImageBookmarkService.mark_used(img_dir, [os.path.basename(image_path)])
+            except Exception as bm_err:
+                print(f"⚠️ Bookmark persistence warning: {bm_err}")
 
             if os.path.exists(temp_audio_path):
                 try:

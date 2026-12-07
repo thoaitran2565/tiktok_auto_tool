@@ -125,7 +125,7 @@
             font-size: 20px;
             font-weight: 700;
             background: linear-gradient(135deg, #a5b4fc 0%, #6366f1 100%);
-            -webkit-background-clip: text;
+            background-clip: text;
             -webkit-text-fill-color: transparent;
             display: inline-flex;
             align-items: center;
@@ -235,6 +235,52 @@
             align-items: center;
             justify-content: space-between;
             width: 100%;
+            gap: 10px;
+            flex-wrap: wrap;
+        }
+
+        .bookmark-pill {
+            font-size: 11px;
+            padding: 3px 10px;
+            border-radius: 12px;
+            background: rgba(16, 185, 129, 0.14);
+            color: #6ee7b7;
+            border: 1px solid rgba(16, 185, 129, 0.35);
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            white-space: nowrap;
+        }
+
+        .bookmark-pill.exhausted {
+            background: rgba(245, 158, 11, 0.18);
+            color: #fbbf24;
+            border-color: rgba(245, 158, 11, 0.45);
+        }
+
+        .exhaustion-banner {
+            display: none;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            padding: 10px 14px;
+            border-radius: 10px;
+            background: rgba(245, 158, 11, 0.14);
+            border: 1px solid rgba(245, 158, 11, 0.4);
+            color: #fde68a;
+            font-size: 13px;
+            flex-shrink: 0;
+        }
+
+        .expanded-bookmark-row {
+            grid-column: 1 / -1;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding-top: 6px;
+            border-top: 1px solid rgba(255, 255, 255, 0.06);
+            gap: 10px;
+            flex-wrap: wrap;
         }
 
         #setupSection.collapsed #setupSummaryBar {
@@ -868,7 +914,8 @@
         .modal-preview-stage img.grabbing,
         .media-modal-body img.grabbing {
             cursor: grabbing !important;
-            transition: none; /* Không trễ khi kéo rê */
+            transition: none;
+            /* Không trễ khi kéo rê */
         }
 
         /* Modal Zoom Badge & Controls */
@@ -969,15 +1016,15 @@
             border-radius: 50%;
         }
 
-        .switch-sm input:checked + .slider-sm {
+        .switch-sm input:checked+.slider-sm {
             background-color: var(--primary);
         }
 
-        .switch-sm input:focus + .slider-sm {
+        .switch-sm input:focus+.slider-sm {
             box-shadow: 0 0 1px var(--primary);
         }
 
-        .switch-sm input:checked + .slider-sm:before {
+        .switch-sm input:checked+.slider-sm:before {
             transform: translateX(14px);
         }
 
@@ -1212,17 +1259,29 @@
                     style="font-size: 13px; color: #cbd5e1; display: inline-flex; align-items: center; gap: 8px;">
                     <i class="fa-solid fa-folder-check" style="color: var(--success);"></i> Đã quét thư mục
                 </span>
-                <span id="setupProfileBadge" style="font-size: 11px; padding: 2px 8px; border-radius: 12px; background: rgba(99, 102, 241, 0.2); color: #a5b4fc; border: 1px solid rgba(99, 102, 241, 0.4);">
-                    <i class="fa-solid fa-bolt"></i> Tốc độ tối đa
-                </span>
-                <button class="btn btn-secondary btn-sm" onclick="toggleSetupSection(true)" style="padding: 4px 10px;">
-                    <i class="fa-solid fa-pen-to-square"></i> Đổi thư mục
-                </button>
+                <div style="display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                    <span id="summaryBookmarkPill" class="bookmark-pill" title="Lịch sử chọn ảnh không trùng lặp">
+                        <i class="fa-solid fa-bookmark"></i> <span id="summaryBookmarkText">Ảnh: 0 / 0</span>
+                    </span>
+                    <button class="btn btn-secondary btn-sm" onclick="resetImageBookmarks()" style="padding: 4px 10px;"
+                        title="Đặt lại lịch sử ảnh để bắt đầu chu kỳ chọn mới">
+                        <i class="fa-solid fa-clock-rotate-left"></i> Reset lịch sử ảnh
+                    </button>
+                    <span id="setupProfileBadge"
+                        style="font-size: 11px; padding: 2px 8px; border-radius: 12px; background: rgba(99, 102, 241, 0.2); color: #a5b4fc; border: 1px solid rgba(99, 102, 241, 0.4);">
+                        <i class="fa-solid fa-bolt"></i> Tốc độ tối đa
+                    </span>
+                    <button class="btn btn-secondary btn-sm" onclick="toggleSetupSection(true)"
+                        style="padding: 4px 10px;">
+                        <i class="fa-solid fa-pen-to-square"></i> Đổi thư mục
+                    </button>
+                </div>
             </div>
             <div class="setup-expanded-content">
                 <div class="form-group-compact">
                     <label><i class="fa-regular fa-image"></i> Thư mục Ảnh nguồn:</label>
-                    <input type="text" id="imageFolderPath" placeholder="Ví dụ: D:\Media\Images">
+                    <input type="text" id="imageFolderPath" placeholder="Ví dụ: D:\Media\Images"
+                        onchange="fetchImageBookmarkStats(this.value)">
                 </div>
 
                 <div class="form-group-compact">
@@ -1232,7 +1291,8 @@
 
                 <div class="form-group-compact" style="min-width: 175px;">
                     <label><i class="fa-solid fa-gauge-high"></i> Cấu hình hiệu năng:</label>
-                    <select id="performanceProfileSelect" onchange="changePerformanceProfile(this.value)" style="padding: 7px 10px; border-radius: 6px; background: rgba(30, 41, 59, 0.9); color: #f1f5f9; border: 1px solid rgba(255, 255, 255, 0.15); font-size: 12px; outline: none; cursor: pointer;">
+                    <select id="performanceProfileSelect" onchange="changePerformanceProfile(this.value)"
+                        style="padding: 7px 10px; border-radius: 6px; background: rgba(30, 41, 59, 0.9); color: #f1f5f9; border: 1px solid rgba(255, 255, 255, 0.15); font-size: 12px; outline: none; cursor: pointer;">
                         <option value="max_speed">⚡ Tốc độ tối đa (GPU/Ultrafast)</option>
                         <option value="balanced">⚖️ Cân bằng (Chất lượng cao)</option>
                     </select>
@@ -1241,11 +1301,33 @@
                 <button id="scanBtn" class="btn" onclick="loadFolders()" style="padding: 9px 18px;">
                     <i id="scanIcon" class="fa-solid fa-folder-open"></i> <span id="scanText">Quét Thư Mục</span>
                 </button>
+
+                <div class="expanded-bookmark-row">
+                    <span id="expandedBookmarkPill" class="bookmark-pill">
+                        <i class="fa-solid fa-bookmark"></i> <span id="expandedBookmarkText">Đã dùng: 0 / 0 ảnh (Còn
+                            lại: 0)</span>
+                    </span>
+                    <button class="btn btn-secondary btn-sm" onclick="resetImageBookmarks()" style="padding: 4px 12px;">
+                        <i class="fa-solid fa-clock-rotate-left"></i> Reset lịch sử ảnh
+                    </button>
+                </div>
             </div>
         </div>
 
         <!-- Hàng Đợi & Render (Khu vực cuộn độc lập) -->
         <div id="queueSection">
+            <!-- Cảnh báo hết kho ảnh mới -->
+            <div id="exhaustionAlertBanner" class="exhaustion-banner">
+                <div style="display: flex; align-items: center; gap: 8px;">
+                    <i class="fa-solid fa-triangle-exclamation" style="color: #f59e0b; font-size: 16px;"></i>
+                    <span id="exhaustionAlertText">Kho ảnh đã sử dụng hết ảnh chưa từng chọn! Vui lòng Reset lịch sử ảnh
+                        hoặc bổ sung thêm ảnh mới.</span>
+                </div>
+                <button class="btn btn-sm" onclick="resetImageBookmarks()"
+                    style="background: rgba(245, 158, 11, 0.25); border: 1px solid rgba(245, 158, 11, 0.6); color: #fde68a;">
+                    <i class="fa-solid fa-clock-rotate-left"></i> Reset lịch sử ảnh
+                </button>
+            </div>
             <!-- Thẻ tóm tắt hàng đợi & dự đoán tổng thời gian -->
             <div id="queueSummaryCard" class="queue-summary-card">
                 <div class="queue-summary-stats">
@@ -1309,7 +1391,10 @@
                 const res = await fetch('/api/get-config');
                 const data = await res.json();
                 if (data.success && data.config) {
-                    if (data.config.image_folder) document.getElementById('imageFolderPath').value = data.config.image_folder;
+                    if (data.config.image_folder) {
+                        document.getElementById('imageFolderPath').value = data.config.image_folder;
+                        fetchImageBookmarkStats(data.config.image_folder);
+                    }
                     if (data.config.video_folder) document.getElementById('videoFolderPath').value = data.config.video_folder;
                     if (data.config.performance_profile) {
                         const selectEl = document.getElementById('performanceProfileSelect');
@@ -1319,6 +1404,106 @@
                 }
             } catch (err) { }
         });
+
+        function updateBookmarkStatsUI(stats, showExhaustionBanner = false) {
+            const banner = document.getElementById('exhaustionAlertBanner');
+            const bannerText = document.getElementById('exhaustionAlertText');
+            if (!stats) {
+                if (banner && showExhaustionBanner) banner.style.display = 'flex';
+                return;
+            }
+            const total = stats.total_images || 0;
+            const used = stats.used_count || 0;
+            const remaining = stats.remaining_count !== undefined ? stats.remaining_count : Math.max(0, total - used);
+            const cycle = stats.cycle_count || 1;
+            const exhausted = Boolean(stats.is_exhausted && total > 0);
+
+            const sumPill = document.getElementById('summaryBookmarkPill');
+            const sumText = document.getElementById('summaryBookmarkText');
+            const expPill = document.getElementById('expandedBookmarkPill');
+            const expText = document.getElementById('expandedBookmarkText');
+
+            if (sumText) sumText.innerText = `Đã dùng: ${used}/${total} (Còn ${remaining}) • Chu kỳ #${cycle}`;
+            if (expText) expText.innerText = `Đã dùng: ${used} / ${total} ảnh (Còn lại: ${remaining}) • Chu kỳ #${cycle}`;
+
+            if (sumPill) sumPill.classList.toggle('exhausted', exhausted || remaining === 0 && total > 0);
+            if (expPill) expPill.classList.toggle('exhausted', exhausted || remaining === 0 && total > 0);
+
+            if (banner) {
+                if (exhausted || showExhaustionBanner) {
+                    banner.style.display = 'flex';
+                    if (bannerText) {
+                        bannerText.innerText = exhausted
+                            ? `Kho ảnh đã dùng hết toàn bộ ${total} ảnh (0 ảnh mới còn lại)! Vui lòng Reset lịch sử ảnh hoặc bổ sung ảnh mới.`
+                            : `Cảnh báo: Kho ảnh chỉ còn ${remaining} ảnh chưa dùng, không đủ cho toàn bộ hàng đợi! Một số video sẽ tạm chờ ảnh mới.`;
+                    }
+                } else {
+                    banner.style.display = 'none';
+                }
+            }
+        }
+
+        async function fetchImageBookmarkStats(folderOverride = '') {
+            try {
+                const folder = (folderOverride || document.getElementById('imageFolderPath')?.value || '').trim();
+                const url = folder
+                    ? `/api/image-bookmark-stats?image_folder=${encodeURIComponent(folder)}`
+                    : '/api/image-bookmark-stats';
+                const res = await fetch(url);
+                const data = await res.json();
+                if (data.success && data.stats) {
+                    updateBookmarkStatsUI(data.stats);
+                }
+            } catch (err) {
+                console.error('Lỗi tải thống kê bookmark:', err);
+            }
+        }
+
+        async function resetImageBookmarks() {
+            const folder = (document.getElementById('imageFolderPath')?.value || '').trim();
+            if (!confirm('Bạn có chắc muốn Reset lịch sử chọn ảnh? Tất cả ảnh trong thư mục sẽ có thể được chọn ngẫu nhiên lại (không trùng trong chu kỳ mới).')) {
+                return false;
+            }
+            try {
+                const res = await fetch('/api/reset-image-bookmarks', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ image_folder: folder })
+                });
+                const data = await res.json();
+                if (data.success) {
+                    if (data.available_images && data.available_images.length > 0) {
+                        availableImages = data.available_images;
+                    }
+                    if (data.queue && data.queue.length > 0 && rawQueueData.length > 0) {
+                        const srvMap = {};
+                        data.queue.forEach(q => srvMap[q.id] = q);
+                        rawQueueData = rawQueueData.map(local => {
+                            const srv = srvMap[local.id];
+                            if (srv && local.status !== 'Hoàn thành' && local.status !== 'Đang render') {
+                                return { ...local, ...srv };
+                            }
+                            return local;
+                        });
+                        renderQueueTable();
+                        updateQueueSummary();
+                        const startBtn = document.getElementById('startBtn');
+                        if (startBtn && rawQueueData.some(x => x.status !== 'Hoàn thành' && !x.image_exhausted)) {
+                            startBtn.disabled = false;
+                            document.getElementById('startBtnText').innerText = 'Bắt Đầu Render';
+                        }
+                    }
+                    updateBookmarkStatsUI(data.stats, false);
+                    alert(data.message || 'Đã đặt lại lịch sử chọn ảnh thành công!');
+                    return true;
+                } else {
+                    alert('Lỗi reset lịch sử ảnh: ' + (data.error || ''));
+                }
+            } catch (err) {
+                alert('Không thể kết nối server khi reset lịch sử ảnh!');
+            }
+            return false;
+        }
 
         function updateProfileBadge(profile) {
             const badge = document.getElementById('setupProfileBadge');
@@ -1415,6 +1600,7 @@
                 if (data.success) {
                     availableImages = data.available_images;
                     rawQueueData = data.queue;
+                    updateBookmarkStatsUI(data.bookmark_stats, Boolean(data.exhausted_warning));
 
                     // Tự động thu gọn thanh nhập thư mục thành đường dẫn rút gọn
                     toggleSetupSection(false);
@@ -1438,12 +1624,24 @@
 
                     document.getElementById('queueSection').style.display = 'flex';
                     const startBtn = document.getElementById('startBtn');
-                    if (rawQueueData.length > 0) {
+                    if (rawQueueData.length > 0 && rawQueueData.some(x => !x.image_exhausted)) {
                         startBtn.disabled = false;
                     }
                     resetScanButton(scanBtn, scanIcon, scanText);
                 } else {
-                    alert('Lỗi: ' + data.error);
+                    if (data.bookmark_stats) updateBookmarkStatsUI(data.bookmark_stats, Boolean(data.exhausted));
+                    if (data.exhausted) {
+                        if (confirm(data.error + '\n\nBạn có muốn Reset lịch sử ảnh ngay bây giờ để quét lại không?')) {
+                            const ok = await resetImageBookmarks();
+                            if (ok) {
+                                resetScanButton(scanBtn, scanIcon, scanText);
+                                await loadFolders();
+                                return;
+                            }
+                        }
+                    } else {
+                        alert('Lỗi: ' + data.error);
+                    }
                     resetScanButton(scanBtn, scanIcon, scanText);
                 }
             } catch (err) {
@@ -1551,6 +1749,7 @@
                 // Cột 2: Ảnh ghép mẫu - hiển thị đơn ảnh hoặc nhiều ảnh tùy công tắc
                 const isMulti = Boolean(item.is_multi_image);
                 const imgCount = item.image_count || 10;
+                const isImgExhausted = Boolean(item.image_exhausted || (!isMulti && !item.image_name));
                 const col2Html = `
                     <td class="col-image-config">
                         <!-- Toggle Switch: Ghép nhiều ảnh -->
@@ -1564,16 +1763,23 @@
 
                         <!-- Mode 1: Đơn ảnh (Mặc định) -->
                         <div id="single-image-box-${item.id}" style="${isMulti ? 'display: none;' : 'display: flex; flex-direction: column; align-items: flex-start; gap: 4px;'}">
-                            <img class="preview-image" 
-                                 src="/media/image-by-name/${encodeURIComponent(item.image_name)}" 
-                                 id="img-preview-${item.id}" 
-                                 onclick="${isCompleted ? '' : `openImagePickerModal(${item.id})`}" 
-                                 title="${isCompleted ? 'Đã render - không thể đổi ảnh' : 'Nhấp để xem và đổi ảnh mẫu'}">
-                            ${!isCompleted ? `
-                                <span style="font-size: 10px; color: #94a3b8; cursor: pointer;" onclick="openImagePickerModal(${item.id})">
-                                    <i class="fa-solid fa-wand-magic-sparkles"></i> Đổi ảnh
-                                </span>
-                            ` : ''}
+                            ${isImgExhausted ? `
+                                <div style="width: 48px; height: 85px; border-radius: 6px; border: 1px dashed rgba(245, 158, 11, 0.55); background: rgba(245, 158, 11, 0.1); display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; color: #fbbf24; font-size: 9px; padding: 3px;" title="Hết ảnh mới chưa từng dùng">
+                                    <i class="fa-solid fa-triangle-exclamation" style="font-size: 14px; margin-bottom: 3px;"></i>
+                                    Hết ảnh
+                                </div>
+                            ` : `
+                                <img class="preview-image" 
+                                     src="/media/image-by-name/${encodeURIComponent(item.image_name)}" 
+                                     id="img-preview-${item.id}" 
+                                     onclick="${isCompleted ? '' : `openImagePickerModal(${item.id})`}" 
+                                     title="${isCompleted ? 'Đã render - không thể đổi ảnh' : 'Nhấp để xem và đổi ảnh mẫu'}">
+                                ${!isCompleted ? `
+                                    <span style="font-size: 10px; color: #94a3b8; cursor: pointer;" onclick="openImagePickerModal(${item.id})">
+                                        <i class="fa-solid fa-wand-magic-sparkles"></i> Đổi ảnh
+                                    </span>
+                                ` : ''}
+                            `}
                         </div>
 
                         <!-- Mode 2: Nhiều ảnh (Slideshow) -->
@@ -1665,7 +1871,7 @@
         function getStatusBadgeClass(status) {
             if (status === 'Đang render') return 'status-running';
             if (status === 'Hoàn thành') return 'status-done';
-            if (status === 'Lỗi') return 'status-error';
+            if (status === 'Lỗi' || status === 'Chờ ảnh mới') return 'status-error';
             if (status === 'Đã nạp trước' || status === 'ready') return 'status-prefetched';
             if (status === 'Đang nạp nền...' || status === 'in_progress') return 'status-prefetching';
             return 'status-wait';
@@ -1675,6 +1881,7 @@
             if (status === 'Đang render') return '<i class="fa-solid fa-spinner fa-spin"></i>';
             if (status === 'Hoàn thành') return '<i class="fa-solid fa-circle-check"></i>';
             if (status === 'Lỗi') return '<i class="fa-solid fa-circle-exclamation"></i>';
+            if (status === 'Chờ ảnh mới') return '<i class="fa-solid fa-triangle-exclamation"></i>';
             if (status === 'Đã nạp trước' || status === 'ready') return '<i class="fa-solid fa-bolt" style="color: #fbbf24;"></i>';
             if (status === 'Đang nạp nền...' || status === 'in_progress') return '<i class="fa-solid fa-spinner fa-spin" style="color: #60a5fa;"></i>';
             return '<i class="fa-regular fa-clock"></i>';
@@ -1948,8 +2155,13 @@
         }
 
         async function pickRandomImage() {
+            const { itemId, candidateImage } = imagePickerSession;
             try {
-                const res = await fetch('/api/random-image');
+                const params = new URLSearchParams();
+                if (itemId !== null && itemId !== undefined) params.set('item_id', itemId);
+                if (candidateImage) params.set('exclude', candidateImage);
+
+                const res = await fetch(`/api/random-image?${params.toString()}`);
                 const data = await res.json();
                 if (data.success && data.image_name) {
                     const chosen = data.image_name;
@@ -1960,18 +2172,11 @@
                     selectCandidateImage(chosen);
                     return;
                 }
-            } catch (e) { }
-
-            // Fallback chọn từ danh sách đã tải
-            if (!availableImages || availableImages.length === 0) return;
-            if (availableImages.length === 1) {
-                alert('Thư mục chỉ có duy nhất 1 ảnh!');
+                alert(data.error || 'Đã hết ảnh chưa từng chọn trong thư mục! Vui lòng Reset lịch sử ảnh hoặc thêm ảnh mới.');
                 return;
+            } catch (e) {
+                alert('Lỗi kết nối khi lấy ảnh ngẫu nhiên!');
             }
-            const current = imagePickerSession.candidateImage;
-            const candidates = availableImages.filter(x => x !== current);
-            const chosen = candidates[Math.floor(Math.random() * candidates.length)];
-            selectCandidateImage(chosen);
         }
 
         async function confirmImageSwap() {
@@ -2224,22 +2429,33 @@
         }
 
         async function addSlotToMultiImage() {
-            const { imageList } = multiImagePickerSession;
+            const { itemId, imageList } = multiImagePickerSession;
             if (imageList.length >= 50) {
                 alert('Tối đa là 50 ảnh!');
                 return;
             }
 
-            const candidates = availableImages.filter(x => !imageList.includes(x));
-            const pool = candidates.length > 0 ? candidates : availableImages;
-            if (!pool || pool.length === 0) {
-                alert('Không có ảnh nào trong thư mục!');
-                return;
+            try {
+                const res = await fetch('/api/random-images-batch', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ count: 1, item_id: itemId, exclude: imageList })
+                });
+                const data = await res.json();
+                if (data.success && data.images && data.images.length > 0) {
+                    const chosen = data.images[0];
+                    if (!availableImages.includes(chosen)) {
+                        availableImages.unshift(chosen);
+                    }
+                    imageList.push(chosen);
+                    multiImagePickerSession.activeSlotIndex = imageList.length - 1;
+                    renderMultiImagePickerModalContent();
+                } else {
+                    alert(data.error || 'Đã hết ảnh chưa dùng để thêm vào slideshow!');
+                }
+            } catch (e) {
+                alert('Lỗi kết nối khi lấy thêm ảnh mới!');
             }
-            const chosen = pool[Math.floor(Math.random() * pool.length)];
-            imageList.push(chosen);
-            multiImagePickerSession.activeSlotIndex = imageList.length - 1;
-            renderMultiImagePickerModalContent();
         }
 
         async function rerollMultiImageBatchModal() {
@@ -2250,7 +2466,7 @@
                 const res = await fetch('/api/random-images-batch', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ count: count, exclude: [] })
+                    body: JSON.stringify({ count: count, item_id: itemId, exclude: [] })
                 });
                 const data = await res.json();
                 if (data.success && data.images && data.images.length > 0) {
@@ -2334,6 +2550,9 @@
                 const data = await res.json();
                 if (data.success) {
                     availableImages = data.available_images || availableImages;
+                    if (data.bookmark_stats) {
+                        updateBookmarkStatsUI(data.bookmark_stats, Boolean(data.exhausted_warning));
+                    }
 
                     // Giữ nguyên trạng thái render đang chạy hoặc đã xong
                     const serverQueue = data.queue || [];
@@ -2515,6 +2734,12 @@
 
                 const item = rawQueueData[i];
                 if (item.status === 'Hoàn thành') continue;
+                if (item.image_exhausted || item.status === 'Chờ ảnh mới') {
+                    stopBatchRender();
+                    updateBookmarkStatsUI(null, true);
+                    alert(`Tạm dừng render tại video #${i + 1}: Đã hết ảnh chưa từng chọn! Vui lòng bấm 'Reset lịch sử ảnh' hoặc thêm ảnh mới vào thư mục.`);
+                    break;
+                }
 
                 // Tự động cuộn hàng đang chạy lên đầu khung nhìn, căn chuẩn dưới sticky header
                 const rowEl = document.getElementById(`row-${item.id}`);
@@ -2568,6 +2793,9 @@
                         item.has_lyrics = data.has_lyrics;
                         item.output_file = data.output_file;
                         item.output_folder = data.output_folder;
+                        if (data.bookmark_stats) {
+                            updateBookmarkStatsUI(data.bookmark_stats);
+                        }
 
                         progressFill.style.width = '100%';
                         progressText.innerHTML = '<span style="color: #34d399;"><i class="fa-solid fa-circle-check"></i> Render thành công!</span>';
@@ -2628,6 +2856,12 @@
                         document.getElementById(`result-${item.id}`).innerHTML = `<span style="color: #f87171;">${data.error}</span>`;
 
                         if (tl) tl.style.display = 'block';
+                        if (data.exhausted) {
+                            stopBatchRender();
+                            updateBookmarkStatsUI(null, true);
+                            alert(data.error || 'Kho ảnh đã dùng hết ảnh mới! Tạm dừng hàng đợi.');
+                            break;
+                        }
                     }
                 } catch (err) {
                     if (pollInterval) clearInterval(pollInterval);
@@ -2643,11 +2877,17 @@
             }
 
             if (pollInterval) clearInterval(pollInterval);
+            const hasRemainingRenderable = rawQueueData.some(x => x.status !== 'Hoàn thành');
             isRunning = false;
             document.getElementById('startBtn').style.display = 'inline-flex';
-            document.getElementById('startBtn').disabled = true;
-            document.getElementById('startBtnText').innerText = 'Đã Render Hoàn Tất';
             document.getElementById('stopBtn').style.display = 'none';
+            if (hasRemainingRenderable) {
+                document.getElementById('startBtn').disabled = false;
+                document.getElementById('startBtnText').innerText = 'Tiếp Tục Render';
+            } else {
+                document.getElementById('startBtn').disabled = true;
+                document.getElementById('startBtnText').innerText = 'Đã Render Hoàn Tất';
+            }
         }
 
         function stopBatchRender() {

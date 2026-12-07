@@ -3,38 +3,79 @@ import random
 import subprocess
 from typing import List, Tuple, Optional
 
+from services.image_bookmark_service import ImageBookmarkService
+
 
 class ScannerService:
     """
     Dedicated media discovery and file scanning service.
-    Implements non-blocking lazy iterators, fast file-size duration heuristics,
-    and fallback video duration extraction.
+    Implements non-blocking lazy iterators, full-directory non-repeating image sampling,
+    fast file-size duration heuristics, and fallback video duration extraction.
     """
 
     IMAGE_EXTENSIONS = ('.png', '.jpg', '.jpeg', '.webp')
     VIDEO_EXTENSIONS = ('.mp4', '.avi', '.mov', '.mkv', '.webm')
 
     @classmethod
-    def scan_sample_images(cls, img_folder: str, limit: int = 60) -> List[str]:
+    def scan_all_images(cls, img_folder: str) -> List[str]:
         """
-        Lazily collects up to `limit` valid image filenames using os.scandir.
-        Does NOT traverse or collect all 25,000+ files, executing in <1ms.
+        Fast full enumeration of all valid image filenames in `img_folder` using os.scandir.
+        Does NOT invoke os.stat() per file, scaling to 25,000+ images in milliseconds.
         """
         if not img_folder or not os.path.isdir(img_folder):
             return []
 
-        sample_images: List[str] = []
+        images: List[str] = []
         try:
             with os.scandir(img_folder) as it:
                 for entry in it:
                     if entry.is_file() and entry.name.lower().endswith(cls.IMAGE_EXTENSIONS):
-                        sample_images.append(entry.name)
-                        if len(sample_images) >= limit:
-                            break
+                        images.append(entry.name)
         except Exception:
             return []
 
-        return sample_images
+        return images
+
+    @classmethod
+    def get_unused_images(
+        cls,
+        img_folder: str,
+        exclude: Optional[List[str]] = None,
+        bookmark_file: Optional[str] = None
+    ) -> List[str]:
+        """
+        Returns all valid image filenames in `img_folder` excluding both
+        persisted bookmarked images and runtime `exclude` names (active queue items).
+        """
+        all_images = cls.scan_all_images(img_folder)
+        if not all_images:
+            return []
+
+        used_set = ImageBookmarkService.get_used_images(img_folder, bookmark_file=bookmark_file)
+        exclude_set = set(exclude or [])
+        if not used_set and not exclude_set:
+            return all_images
+
+        blocked = used_set | exclude_set
+        return [img for img in all_images if img not in blocked]
+
+    @classmethod
+    def scan_sample_images(
+        cls,
+        img_folder: str,
+        limit: int = 60,
+        exclude: Optional[List[str]] = None,
+        bookmark_file: Optional[str] = None
+    ) -> List[str]:
+        """
+        Randomly samples up to `limit` unused image filenames from the entire directory
+        for UI thumbnail browsing, excluding already-bookmarked images.
+        """
+        unused = cls.get_unused_images(img_folder, exclude=exclude, bookmark_file=bookmark_file)
+        if not unused:
+            return []
+        sample_size = min(limit, len(unused))
+        return random.sample(unused, sample_size)
 
     @classmethod
     def scan_videos(cls, vid_folder: str) -> List[Tuple[str, str, int]]:
@@ -62,46 +103,61 @@ class ScannerService:
         return videos
 
     @classmethod
-    def get_random_image(cls, img_folder: str) -> Optional[str]:
+    def get_random_image(
+        cls,
+        img_folder: str,
+        exclude: Optional[List[str]] = None,
+        bookmark_file: Optional[str] = None
+    ) -> Optional[str]:
         """
-        Retrieves a single random image filename from the entire directory.
-        Used specifically by modal 'Chọn ngẫu nhiên' action on-demand.
+        Retrieves a single random unused image filename from the entire directory,
+        strictly excluding bookmarked history and `exclude` list.
+        Returns None when pool is exhausted (never repeats used images).
         """
-        if not img_folder or not os.path.isdir(img_folder):
+        unused = cls.get_unused_images(img_folder, exclude=exclude, bookmark_file=bookmark_file)
+        if not unused:
             return None
-
-        try:
-            images = [f for f in os.listdir(img_folder) if f.lower().endswith(cls.IMAGE_EXTENSIONS)]
-            if images:
-                return random.choice(images)
-        except Exception:
-            pass
-
-        return None
+        return random.choice(unused)
 
     @classmethod
-    def get_random_images_batch(cls, img_folder: str, count: int = 10, exclude: Optional[List[str]] = None) -> List[str]:
+    def get_random_images_batch_with_info(
+        cls,
+        img_folder: str,
+        count: int = 10,
+        exclude: Optional[List[str]] = None,
+        bookmark_file: Optional[str] = None
+    ) -> Tuple[List[str], int]:
         """
-        Samples up to `count` distinct random image filenames from the image directory.
-        If folder has fewer images than count, returns all available images (shuffled).
+        Strictly samples `count` distinct random unused image filenames from `img_folder`.
+        Returns (sampled_images, total_available_unused).
+        If fewer than `count` unused images exist, returns ([], total_available_unused)
+        without falling back to used images.
         """
-        if not img_folder or not os.path.isdir(img_folder):
-            return []
+        unused = cls.get_unused_images(img_folder, exclude=exclude, bookmark_file=bookmark_file)
+        avail = len(unused)
+        if avail < count or count <= 0:
+            return [], avail
+        return random.sample(unused, count), avail
 
-        try:
-            images = [f for f in os.listdir(img_folder) if f.lower().endswith(cls.IMAGE_EXTENSIONS)]
-            if not images:
-                return []
-            
-            exclude_set = set(exclude or [])
-            pool = [x for x in images if x not in exclude_set]
-            if len(pool) < count:
-                pool = images  # Fall back to full pool if excluded set is too restrictive
-
-            sample_size = min(count, len(pool))
-            return random.sample(pool, sample_size)
-        except Exception:
-            return []
+    @classmethod
+    def get_random_images_batch(
+        cls,
+        img_folder: str,
+        count: int = 10,
+        exclude: Optional[List[str]] = None,
+        bookmark_file: Optional[str] = None
+    ) -> List[str]:
+        """
+        Samples `count` distinct random unused image filenames from the image directory.
+        Returns empty list if fewer than `count` unused images remain.
+        """
+        sampled, _ = cls.get_random_images_batch_with_info(
+            img_folder=img_folder,
+            count=count,
+            exclude=exclude,
+            bookmark_file=bookmark_file
+        )
+        return sampled
 
     @classmethod
     def estimate_fast_duration(cls, size_bytes: int) -> float:
