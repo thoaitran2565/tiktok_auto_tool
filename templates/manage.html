@@ -123,6 +123,12 @@
             border: 1px solid rgba(245, 158, 11, 0.35); border-radius: 10px;
             padding: 2px 7px; font-size: 11px; font-weight: 600;
         }
+        .badge-substandard {
+            display: inline-flex; align-items: center; gap: 4px;
+            background: rgba(249, 115, 22, 0.16); color: #fdba74;
+            border: 1px solid rgba(249, 115, 22, 0.4); border-radius: 10px;
+            padding: 2px 7px; font-size: 11px; font-weight: 600;
+        }
 
         /* Video Modal */
         .modal {
@@ -263,27 +269,41 @@
 
             filtered.forEach(vid => {
                 const statusClass = getStatusClass(vid.status);
-                const folder = vid.output_folder || 'outputs';
-                const hasLyrics = (vid.has_lyrics !== false && folder !== 'outputs-no-lyrics');
-                const badgeHtml = hasLyrics
-                    ? `<span class="badge-lyrics"><i class="fa-solid fa-music"></i> Có lyrics</span>`
-                    : `<span class="badge-no-lyrics"><i class="fa-solid fa-volume-xmark"></i> Không lời</span>`;
+                const folder = vid.resolved_folder || vid.output_folder || 'outputs';
+                const hasLyrics = (vid.has_lyrics !== false && folder !== 'outputs-no-lyrics' && folder !== 'outputs/no-lyrics' && vid.quality_tier !== 'no_lyrics');
+                let badgeHtml = `<span class="badge-lyrics"><i class="fa-solid fa-music"></i> Lyrics đạt chuẩn</span>`;
+                if (!hasLyrics) {
+                    badgeHtml = `<span class="badge-no-lyrics"><i class="fa-solid fa-volume-xmark"></i> Không lời</span>`;
+                } else if (vid.quality_tier === 'substandard' || folder === 'outputs/substandard') {
+                    badgeHtml = `<span class="badge-substandard"><i class="fa-solid fa-triangle-exclamation"></i> Lyrics chưa chuẩn</span>`;
+                }
 
-                const downloadUrl = (folder === 'outputs-no-lyrics')
-                    ? `/download/no-lyrics/${vid.filename}`
-                    : `/download/${vid.filename}`;
+                let downloadUrl = vid.download_url || encodeUrlPath('download', vid.filename);
+                if (!vid.download_url) {
+                    if (folder.startsWith('outputs/')) {
+                        downloadUrl = encodeUrlPath('download', folder.slice('outputs/'.length), vid.filename);
+                    } else if (folder === 'outputs-no-lyrics') {
+                        downloadUrl = encodeUrlPath('download', 'no-lyrics', vid.filename);
+                    }
+                }
 
                 const tr = document.createElement('tr');
-                tr.innerHTML = `
-                    <td>
-                        <div style="font-weight: 600; color: #fff; margin-bottom: 4px;">
-                            <i class="fa-regular fa-file-video" style="color: var(--primary); margin-right: 6px;"></i>${vid.title || vid.filename}
-                        </div>
-                        <div>${badgeHtml}</div>
-                    </td>
+                const titleCell = document.createElement('td');
+                const titleDiv = document.createElement('div');
+                titleDiv.style.cssText = 'font-weight: 600; color: #fff; margin-bottom: 4px;';
+                titleDiv.innerHTML = '<i class="fa-regular fa-file-video" style="color: var(--primary); margin-right: 6px;"></i>';
+                titleDiv.appendChild(document.createTextNode(vid.title || vid.filename));
+                const badgeDiv = document.createElement('div');
+                badgeDiv.innerHTML = badgeHtml;
+                titleCell.appendChild(titleDiv);
+                titleCell.appendChild(badgeDiv);
+
+                const safeIdAttr = String(vid.id).replace(/'/g, "\\'");
+                tr.appendChild(titleCell);
+                tr.insertAdjacentHTML('beforeend', `
                     <td style="color: var(--text-muted); font-size: 12px;">${vid.created_at}</td>
                     <td>
-                        <select class="status-select ${statusClass}" onchange="changeStatus('${vid.id}', this.value)">
+                        <select class="status-select ${statusClass}" onchange="changeStatus('${safeIdAttr}', this.value)">
                             <option value="Chờ duyệt" ${vid.status === 'Chờ duyệt' ? 'selected' : ''} style="background: #1e293b; color: #facc15;">🟡 Chờ duyệt</option>
                             <option value="Đã duyệt" ${vid.status === 'Đã duyệt' ? 'selected' : ''} style="background: #1e293b; color: #60a5fa;">🔵 Đã duyệt</option>
                             <option value="Đã đăng" ${vid.status === 'Đã đăng' ? 'selected' : ''} style="background: #1e293b; color: #34d399;">🟢 Đã đăng</option>
@@ -291,14 +311,14 @@
                         </select>
                     </td>
                     <td>
-                        <button class="btn" onclick="playVideo('${vid.id}', '${vid.filename}', '${vid.status}', '${folder}')" style="padding: 6px 12px; font-size: 12px;">
+                        <button class="btn" onclick="playVideoById('${safeIdAttr}')" style="padding: 6px 12px; font-size: 12px;">
                             <i class="fa-solid fa-play"></i> Xem
                         </button>
                         <a href="${downloadUrl}" target="_blank" class="btn" style="padding: 6px 12px; font-size: 12px; background: rgba(16, 185, 129, 0.2); color: #34d399; text-decoration: none;">
                             <i class="fa-solid fa-download"></i> Tải
                         </a>
                     </td>
-                `;
+                `);
                 tbody.appendChild(tr);
             });
         }
@@ -343,12 +363,31 @@
             }
         }
 
-        function playVideo(id, filename, status, folder) {
+        function encodeUrlPath(...parts) {
+            const segs = [];
+            for (const p of parts) {
+                if (!p) continue;
+                for (const s of String(p).replace(/\\/g, '/').split('/')) {
+                    if (s) segs.push(encodeURIComponent(s));
+                }
+            }
+            return '/' + segs.join('/');
+        }
+
+        function playVideoById(id) {
+            const vid = allVideos.find(v => String(v.id) === String(id));
+            if (!vid) return;
+            const folder = vid.resolved_folder || vid.output_folder || 'outputs';
+            const playUrl = vid.play_url || encodeUrlPath(folder, vid.filename);
+            playVideo(vid.id, vid.filename, vid.status, folder, playUrl);
+        }
+
+        function playVideo(id, filename, status, folder, explicitPlayUrl) {
             currentModalVideoId = id;
             document.getElementById('modalTitle').innerText = filename;
             const player = document.getElementById('modalVideoPlayer');
             const targetFolder = folder || 'outputs';
-            player.src = `/${targetFolder}/${filename}`;
+            player.src = explicitPlayUrl || encodeUrlPath(targetFolder, filename);
             document.getElementById('videoModal').style.display = 'flex';
             
             const actionContainer = document.getElementById('modalActionContainer');

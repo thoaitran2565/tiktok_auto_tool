@@ -8,7 +8,7 @@ from services.ffmpeg_encoder import FFmpegEncoderService
 from services.transcription_service import TranscriptionService
 from services.telemetry_manager import telemetry_manager
 from services.render_pipeline import compose_full_canvas_pil, RenderPipeline
-from extract_lyrics import clean_lyrics_with_ai
+from services.extract_lyrics import clean_lyrics_with_ai
 
 def main():
     print("================================================================")

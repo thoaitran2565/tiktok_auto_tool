@@ -2,9 +2,11 @@ import os
 import time
 import threading
 import webbrowser
+from typing import Optional
+from urllib.parse import quote
 from flask import Flask, render_template, request, jsonify, send_from_directory
 
-from extract_lyrics import extract_raw_lyrics, clean_lyrics_with_ai, get_first_line
+from services.extract_lyrics import extract_raw_lyrics, refine_lyrics_hybrid, clean_lyrics_with_ai, get_first_line
 
 from services.config_service import ConfigService
 from services.scanner_service import ScannerService
@@ -21,13 +23,25 @@ from services.render_pipeline import (
 app = Flask(__name__)
 
 OUTPUT_FOLDER = 'outputs'
-OUTPUT_NO_LYRICS_FOLDER = 'outputs-no-lyrics'
+OUTPUT_STANDARD_FOLDER = os.path.join(OUTPUT_FOLDER, 'standard')
+OUTPUT_SUBSTANDARD_FOLDER = os.path.join(OUTPUT_FOLDER, 'substandard')
+OUTPUT_NEW_NO_LYRICS_FOLDER = os.path.join(OUTPUT_FOLDER, 'no-lyrics')
+OUTPUT_TEMP_FOLDER = os.path.join(OUTPUT_FOLDER, 'temp')
+OUTPUT_NO_LYRICS_FOLDER = 'outputs-no-lyrics'  # Legacy directory kept read-compatible
 DATA_FOLDER = 'data'
 
-os.makedirs(OUTPUT_FOLDER, exist_ok=True)
-os.makedirs(OUTPUT_NO_LYRICS_FOLDER, exist_ok=True)
-os.makedirs(DATA_FOLDER, exist_ok=True)
+for _d in (
+    OUTPUT_FOLDER,
+    OUTPUT_STANDARD_FOLDER,
+    OUTPUT_SUBSTANDARD_FOLDER,
+    OUTPUT_NEW_NO_LYRICS_FOLDER,
+    OUTPUT_TEMP_FOLDER,
+    DATA_FOLDER,
+):
+    os.makedirs(_d, exist_ok=True)
+
 app.config['OUTPUT_FOLDER'] = OUTPUT_FOLDER
+app.config['OUTPUT_TEMP_FOLDER'] = OUTPUT_TEMP_FOLDER
 app.config['OUTPUT_NO_LYRICS_FOLDER'] = OUTPUT_NO_LYRICS_FOLDER
 
 # Khởi tạo thư mục phiên từ cấu hình đã lưu nếu có
@@ -113,7 +127,8 @@ def test_lyrics():
         return jsonify({'success': False, 'item_id': item_id, 'error': 'Không tìm thấy file video nguồn!'}), 404
 
     t0 = time.time()
-    temp_audio_path = os.path.join(app.config['OUTPUT_FOLDER'], f"temp_test_audio_{item_id}_{int(time.time()*1000)%100000}.mp3")
+    os.makedirs(app.config['OUTPUT_TEMP_FOLDER'], exist_ok=True)
+    temp_audio_path = os.path.join(app.config['OUTPUT_TEMP_FOLDER'], f"temp_test_audio_{item_id}_{int(time.time()*1000)%100000}.mp3")
     audio_duration = 0.0
 
     try:
@@ -131,10 +146,14 @@ def test_lyrics():
         # Step 2: Speech Transcription (Whisper warm singleton)
         raw_lyrics = extract_raw_lyrics(video_path) or ""
 
-        # Step 3: AI Refinement (Gemini AI with 15s timeout guard)
-        full_lyrics, lyric_source = clean_lyrics_with_ai(raw_lyrics)
+        # Step 3: Hybrid Lyrics Refinement & Quality Gate (8s API timeout -> Code fallback)
+        refined = refine_lyrics_hybrid(raw_lyrics)
+        full_lyrics = refined["full_lyrics"]
+        lyric_source = refined["lyric_source"]
+        quality_tier = refined["quality_tier"]
+        quality_report = refined["quality_report"]
+        has_lyrics = refined["has_lyrics"]
 
-        has_lyrics = bool(lyric_source in ("AI", "Original") and full_lyrics and full_lyrics.strip())
         timestamp = int(time.time())
         if has_lyrics:
             lyric_title = get_first_line(full_lyrics, max_length=100)
@@ -149,6 +168,8 @@ def test_lyrics():
             'raw_lyrics': raw_lyrics,
             'refined_lyrics': full_lyrics,
             'lyric_source': lyric_source,
+            'quality_tier': quality_tier,
+            'quality_report': quality_report,
             'first_line': lyric_title,
             'has_lyrics': has_lyrics,
             'duration_s': audio_duration,
@@ -458,10 +479,20 @@ def render_single():
         target_item['status'] = 'Hoàn thành'
         target_item['is_locked'] = True
         target_item['output_file'] = result.get('output_file')
-        target_item['output_folder'] = result.get('output_folder', 'outputs')
+        target_item['output_folder'] = result.get('output_folder', 'outputs/standard')
+        target_item['quality_tier'] = result.get('quality_tier', 'standard' if result.get('has_lyrics') else 'no_lyrics')
+        target_item['lyric_source'] = result.get('lyric_source', 'Code')
         target_item['has_lyrics'] = result.get('has_lyrics', True)
         folder = target_item['output_folder']
-        video_url = f"/{folder}/{result.get('output_file')}"
+        output_file = result.get('output_file') or ''
+        video_url = _encode_url_path(folder, output_file)
+        if folder.startswith('outputs/'):
+            sub = folder.split('/', 1)[1]
+            download_url = _encode_url_path('download', sub, output_file)
+        elif folder == 'outputs-no-lyrics':
+            download_url = _encode_url_path('download', 'no-lyrics', output_file)
+        else:
+            download_url = _encode_url_path('download', output_file)
 
         updated_stats = {}
         if img_folder and os.path.isdir(img_folder):
@@ -472,10 +503,13 @@ def render_single():
 
         return jsonify({
             'success': True,
-            'output_file': result.get('output_file'),
+            'output_file': output_file,
             'output_folder': folder,
+            'quality_tier': target_item['quality_tier'],
+            'lyric_source': target_item['lyric_source'],
             'has_lyrics': target_item['has_lyrics'],
             'video_url': video_url,
+            'download_url': download_url,
             'is_locked': True,
             'bookmark_stats': updated_stats
         })
@@ -532,10 +566,112 @@ def get_render_telemetry():
     })
 
 
+def _encode_url_path(*parts: str) -> str:
+    segments = []
+    for part in parts:
+        if not part:
+            continue
+        for seg in str(part).replace('\\', '/').split('/'):
+            if seg:
+                segments.append(quote(seg, safe=''))
+    return '/' + '/'.join(segments)
+
+
+def _resolve_output_relpath(requested_path: str) -> Optional[str]:
+    """
+    Safely resolves a requested file inside OUTPUT_FOLDER.
+    Checks exact match first; if missing (relocated/legacy DB entry), searches
+    non-temp subdirectories inside OUTPUT_FOLDER by basename.
+    Rejects traversal attempts and excludes `outputs/temp/`.
+    """
+    if not requested_path:
+        return None
+    norm_req = str(requested_path).replace('\\', '/').lstrip('/')
+    parts = [p for p in norm_req.split('/') if p and p != '.']
+    if not parts or any(p == '..' for p in parts):
+        return None
+
+    out_root = os.path.abspath(app.config['OUTPUT_FOLDER'])
+    candidate = os.path.abspath(os.path.join(out_root, *parts))
+    if os.path.commonpath([out_root, candidate]) != out_root:
+        return None
+    if os.path.isfile(candidate):
+        rel = os.path.relpath(candidate, out_root).replace('\\', '/')
+        if rel == 'temp' or rel.startswith('temp/'):
+            return None
+        return rel
+
+    target_name = os.path.basename(norm_req)
+    if not target_name:
+        return None
+
+    for sub in ('standard', 'substandard', 'no-lyrics', 'ouput-old'):
+        sub_candidate = os.path.join(out_root, sub, target_name)
+        if os.path.isfile(sub_candidate):
+            return f"{sub}/{target_name}"
+
+    for dirpath, dirnames, filenames in os.walk(out_root):
+        dirnames[:] = [d for d in dirnames if d.lower() != 'temp']
+        if target_name in filenames:
+            full_match = os.path.join(dirpath, target_name)
+            rel = os.path.relpath(full_match, out_root).replace('\\', '/')
+            if not (rel == 'temp' or rel.startswith('temp/')):
+                return rel
+
+    return None
+
+
+def _resolve_legacy_no_lyrics_relpath(filename: str) -> Optional[str]:
+    if not filename:
+        return None
+    norm = str(filename).replace('\\', '/').lstrip('/')
+    parts = [p for p in norm.split('/') if p and p != '.']
+    if not parts or any(p == '..' for p in parts):
+        return None
+    legacy_root = os.path.abspath(app.config['OUTPUT_NO_LYRICS_FOLDER'])
+    if not os.path.isdir(legacy_root):
+        return None
+    candidate = os.path.abspath(os.path.join(legacy_root, *parts))
+    if os.path.commonpath([legacy_root, candidate]) != legacy_root:
+        return None
+    if os.path.isfile(candidate):
+        return os.path.relpath(candidate, legacy_root).replace('\\', '/')
+    return None
+
+
 @app.route('/api/get-videos-db', methods=['GET'])
 def get_videos_db():
     db = load_video_db()
-    return jsonify({'success': True, 'videos': db})
+    enriched = []
+    for raw_item in db:
+        item = dict(raw_item)
+        folder = item.get('output_folder', 'outputs')
+        filename = item.get('filename', '')
+        rel_guess = filename
+        if folder.startswith('outputs/'):
+            sub = folder.split('/', 1)[1]
+            rel_guess = f"{sub}/{filename}"
+        elif folder == 'outputs-no-lyrics':
+            rel_guess = f"no-lyrics/{filename}"
+
+        resolved_rel = _resolve_output_relpath(rel_guess)
+        if resolved_rel:
+            resolved_dir = os.path.dirname(resolved_rel)
+            resolved_folder = f"outputs/{resolved_dir}" if resolved_dir else "outputs"
+            item['resolved_folder'] = resolved_folder
+            item['play_url'] = _encode_url_path('outputs', resolved_rel)
+            item['download_url'] = _encode_url_path('download', resolved_rel)
+        else:
+            item['resolved_folder'] = folder
+            item['play_url'] = _encode_url_path(folder, filename)
+            if folder.startswith('outputs/'):
+                item['download_url'] = _encode_url_path('download', folder.split('/', 1)[1], filename)
+            elif folder == 'outputs-no-lyrics':
+                item['download_url'] = _encode_url_path('download', 'no-lyrics', filename)
+            else:
+                item['download_url'] = _encode_url_path('download', filename)
+        enriched.append(item)
+    return jsonify({'success': True, 'videos': enriched})
 
 
 @app.route('/api/update-video-status', methods=['POST'])
@@ -596,22 +732,45 @@ def get_video():
 
 @app.route('/outputs/<path:filename>')
 def get_output_video(filename):
-    return send_from_directory(app.config['OUTPUT_FOLDER'], filename)
+    resolved = _resolve_output_relpath(filename)
+    if resolved:
+        return send_from_directory(os.path.abspath(app.config['OUTPUT_FOLDER']), resolved)
+    return "", 404
 
 
 @app.route('/outputs-no-lyrics/<path:filename>')
 def get_output_no_lyrics_video(filename):
-    return send_from_directory(app.config['OUTPUT_NO_LYRICS_FOLDER'], filename)
+    legacy_rel = _resolve_legacy_no_lyrics_relpath(filename)
+    if legacy_rel:
+        return send_from_directory(os.path.abspath(app.config['OUTPUT_NO_LYRICS_FOLDER']), legacy_rel)
+    resolved = _resolve_output_relpath(f"no-lyrics/{filename}")
+    if resolved:
+        return send_from_directory(os.path.abspath(app.config['OUTPUT_FOLDER']), resolved)
+    return "", 404
 
 
-@app.route('/download/<filename>')
+@app.route('/download/<path:filename>')
 def download_file(filename):
-    return send_from_directory(app.config['OUTPUT_FOLDER'], filename, as_attachment=True)
+    resolved = _resolve_output_relpath(filename)
+    if resolved:
+        return send_from_directory(os.path.abspath(app.config['OUTPUT_FOLDER']), resolved, as_attachment=True)
+    if filename.startswith('no-lyrics/'):
+        bare = filename.split('/', 1)[1]
+        legacy_rel = _resolve_legacy_no_lyrics_relpath(bare)
+        if legacy_rel:
+            return send_from_directory(os.path.abspath(app.config['OUTPUT_NO_LYRICS_FOLDER']), legacy_rel, as_attachment=True)
+    return "", 404
 
 
-@app.route('/download/no-lyrics/<filename>')
+@app.route('/download/no-lyrics/<path:filename>')
 def download_no_lyrics_file(filename):
-    return send_from_directory(app.config['OUTPUT_NO_LYRICS_FOLDER'], filename, as_attachment=True)
+    legacy_rel = _resolve_legacy_no_lyrics_relpath(filename)
+    if legacy_rel:
+        return send_from_directory(os.path.abspath(app.config['OUTPUT_NO_LYRICS_FOLDER']), legacy_rel, as_attachment=True)
+    resolved = _resolve_output_relpath(f"no-lyrics/{filename}")
+    if resolved:
+        return send_from_directory(os.path.abspath(app.config['OUTPUT_FOLDER']), resolved, as_attachment=True)
+    return "", 404
 
 
 def open_browser():

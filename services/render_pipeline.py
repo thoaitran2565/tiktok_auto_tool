@@ -4,50 +4,133 @@ import time
 import json
 import threading
 from datetime import datetime
-from typing import Callable, Optional, Dict, Any, List
+from typing import Callable, Optional, Dict, Any, List, Tuple
 
 from moviepy import ImageClip, AudioFileClip, VideoFileClip, ColorClip, CompositeVideoClip
 from PIL import Image, ImageEnhance, ImageDraw, ImageFont
 import numpy as np
 
-from extract_lyrics import extract_raw_lyrics, clean_lyrics_with_ai, get_first_line
+from services.extract_lyrics import extract_raw_lyrics, refine_lyrics_hybrid, get_first_line
 from services.progress_manager import progress_manager
 from services.telemetry_manager import telemetry_manager
 from services.slideshow_service import SlideshowService
 from services.ffmpeg_encoder import FFmpegEncoderService
 from services.image_bookmark_service import ImageBookmarkService
 
-VIDEOS_DB_FILE = 'videos_db.json'
+VIDEOS_DB_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'videos_db.json')
+
+
+def _load_lyric_font(font_size: int = 30) -> ImageFont.FreeTypeFont:
+    try:
+        return ImageFont.truetype("arial.ttf", font_size)
+    except Exception:
+        return ImageFont.load_default()
+
+
+def _wrap_text_to_width(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.FreeTypeFont,
+    max_width: int
+) -> List[str]:
+    """
+    Wraps text cleanly into lines that never exceed `max_width` pixels,
+    preserving intentional paragraph line breaks and splitting ultra-long tokens by character.
+    """
+    wrapped: List[str] = []
+    for raw_line in text.split('\n'):
+        stripped = raw_line.strip()
+        if not stripped:
+            if wrapped and wrapped[-1] != "":
+                wrapped.append("")
+            continue
+
+        words = stripped.split()
+        current_line = ""
+        for word in words:
+            candidate = f"{current_line} {word}".strip() if current_line else word
+            if draw.textlength(candidate, font=font) <= max_width:
+                current_line = candidate
+            else:
+                if current_line:
+                    wrapped.append(current_line)
+                    current_line = ""
+                # Handle single unbroken token wider than max_width
+                if draw.textlength(word, font=font) > max_width:
+                    token_buf = ""
+                    for ch in word:
+                        if token_buf and draw.textlength(token_buf + ch, font=font) > max_width:
+                            wrapped.append(token_buf)
+                            token_buf = ch
+                        else:
+                            token_buf += ch
+                    current_line = token_buf
+                else:
+                    current_line = word
+        if current_line:
+            wrapped.append(current_line)
+
+    while wrapped and wrapped[-1] == "":
+        wrapped.pop()
+    return wrapped
+
+
+def _compute_lyric_pos_y(target_height: int, lyric_height: int) -> int:
+    """
+    Centers lyrics vertically while keeping tall lyric blocks clear of the upper-right logo (y~260..360).
+    """
+    centered_y = (target_height - lyric_height) // 2
+    return max(0, min(target_height - lyric_height, max(centered_y, 360)))
+
 
 def create_lyrics_image_pil(text: str, img_width: int = 1080, target_height: int = 1920, font_size: int = 30) -> Image.Image:
     """
-    Generate transparent PIL Image containing full lyrics, bounded at max 90% of target video height.
+    Generate transparent PIL Image containing pixel-wrapped lyrics bounded strictly
+    at max 80% of target video height, prioritizing leading/top lines without slicing characters.
     """
-    max_allowed_height = int(target_height * 0.9)
-    temp_img_height = 4000
-    txt_img = Image.new('RGBA', (img_width, temp_img_height), (0, 0, 0, 0))
+    max_allowed_height = int(target_height * 0.80)
+    margin_x = 80
+    top_y = 40
+    bottom_pad = 30
+    spacing = 10
+    max_text_width = max(100, img_width - 2 * margin_x)
+
+    measure_img = Image.new('RGBA', (img_width, max_allowed_height + 200), (0, 0, 0, 0))
+    measure_draw = ImageDraw.Draw(measure_img)
+    font = _load_lyric_font(font_size)
+
+    wrapped_lines = _wrap_text_to_width(measure_draw, text, font, max_text_width)
+    if not wrapped_lines:
+        return Image.new('RGBA', (img_width, 10), (0, 0, 0, 0))
+
+    # Accumulate whole lines top-down strictly within max_allowed_height (80% of frame)
+    accepted_lines: List[str] = []
+    final_height = top_y + bottom_pad + font_size
+    for line in wrapped_lines:
+        candidate_lines = accepted_lines + [line]
+        candidate_text = "\n".join(candidate_lines)
+        bbox = measure_draw.multiline_textbbox((margin_x, top_y), candidate_text, font=font, spacing=spacing)
+        needed_h = int(bbox[3] + bottom_pad)
+        if accepted_lines and needed_h > max_allowed_height:
+            break
+        accepted_lines = candidate_lines
+        final_height = min(needed_h, max_allowed_height)
+
+    while accepted_lines and accepted_lines[-1] == "":
+        accepted_lines.pop()
+
+    final_text = "\n".join(accepted_lines)
+    txt_img = Image.new('RGBA', (img_width, max(10, final_height)), (0, 0, 0, 0))
     draw = ImageDraw.Draw(txt_img)
-
-    try:
-        font = ImageFont.truetype("arial.ttf", font_size)
-    except Exception:
-        font = ImageFont.load_default()
-
-    x = 80
-    y = 50
 
     # Draw black stroke border for readability
     for adj_x, adj_y in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
-        draw.multiline_text((x + adj_x, y + adj_y), text, font=font, fill=(0, 0, 0, 255), spacing=10, align="left")
+        draw.multiline_text((margin_x + adj_x, top_y + adj_y), final_text, font=font, fill=(0, 0, 0, 255), spacing=spacing, align="left")
 
     # Draw white text fill
-    draw.multiline_text((x, y), text, font=font, fill=(255, 255, 255, 255), spacing=10, align="left")
+    draw.multiline_text((margin_x, top_y), final_text, font=font, fill=(255, 255, 255, 255), spacing=spacing, align="left")
 
-    bbox = draw.multiline_textbbox((x, y), text, font=font, spacing=10)
-    text_bottom_y = bbox[3] + 30
-    final_height = min(int(text_bottom_y), max_allowed_height)
-
-    return txt_img.crop((0, 0, img_width, final_height))
+    return txt_img
 
 
 def create_lyrics_image_transparent(text: str, img_width: int = 1080, target_height: int = 1920, font_size: int = 30) -> np.ndarray:
@@ -66,7 +149,7 @@ def compose_full_canvas_pil(
     1. Black matting background
     2. Centered scaled image with 50% brightness reduction
     3. Logo watermark in upper right
-    4. Centered transparent lyrics overlay
+    4. Safe-positioned pixel-wrapped transparent lyrics overlay (<= 80% height)
     """
     canvas = Image.new('RGB', (target_width, target_height), (0, 0, 0))
 
@@ -106,7 +189,7 @@ def compose_full_canvas_pil(
         try:
             lyric_pil = create_lyrics_image_pil(full_lyrics, img_width=target_width, target_height=target_height, font_size=30)
             lw, lh = lyric_pil.size
-            pos_y = max(0, (target_height - lh) // 2)
+            pos_y = _compute_lyric_pos_y(target_height, lh)
             canvas.paste(lyric_pil, (0, pos_y), mask=lyric_pil)
         except Exception as e:
             print(f"⚠️ Lyrics overlay warning: {e}")
@@ -148,14 +231,147 @@ class RenderPipeline:
     5. media_encoding
     6. finalization
     """
-    def __init__(self, output_folder: str = 'outputs', no_lyrics_folder: str = 'outputs-no-lyrics'):
+    def __init__(self, output_folder: str = 'outputs', no_lyrics_folder: Optional[str] = None):
         self.output_folder = output_folder
-        self.no_lyrics_folder = no_lyrics_folder
-        os.makedirs(self.output_folder, exist_ok=True)
-        os.makedirs(self.no_lyrics_folder, exist_ok=True)
+        self.standard_folder = os.path.join(self.output_folder, 'standard')
+        self.substandard_folder = os.path.join(self.output_folder, 'substandard')
+        self.no_lyrics_folder = no_lyrics_folder or os.path.join(self.output_folder, 'no-lyrics')
+        self.temp_folder = os.path.join(self.output_folder, 'temp')
+
+        for d in (
+            self.output_folder,
+            self.standard_folder,
+            self.substandard_folder,
+            self.no_lyrics_folder,
+            self.temp_folder,
+        ):
+            os.makedirs(d, exist_ok=True)
+
         self._prefetch_cache: Dict[Any, Dict[str, Any]] = {}
         self._prefetch_threads: Dict[Any, threading.Thread] = {}
+        self._cancelled_prefetch_ids: set = set()
         self._prefetch_lock = threading.Lock()
+        self._cleanup_stale_temp_files()
+
+    def _cleanup_stale_temp_files(self) -> None:
+        """Sweeps leftover temp_* or TEMP_MPY_* files in root and top-level outputs/."""
+        patterns = ('temp_audio_', 'temp_canvas_', 'temp_slide_', 'temp_test_audio_', 'temp_moviepy_', 'TEMP_MPY_')
+        for scan_dir in ('.', self.output_folder):
+            if not os.path.isdir(scan_dir):
+                continue
+            try:
+                with os.scandir(scan_dir) as it:
+                    for entry in it:
+                        if entry.is_file() and entry.name.startswith(patterns):
+                            try:
+                                os.remove(entry.path)
+                            except Exception:
+                                pass
+            except Exception:
+                pass
+
+    def _make_run_uid(self) -> str:
+        return f"{int(time.time() * 1000) % 1000000}_{threading.get_ident() % 10000}"
+
+    def _cleanup_temp_paths(self, *paths: Optional[str]) -> None:
+        for p in paths:
+            if p and os.path.exists(p):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
+
+    def _resolve_output_destination(
+        self,
+        has_lyrics: bool,
+        quality_tier: str,
+        full_lyrics: str
+    ) -> Tuple[str, str, str, str, str]:
+        """
+        Determines file_prefix, output subfolder name, physical folder path,
+        output filename (collision-safe), and absolute/relative output path.
+        """
+        timestamp = int(time.time())
+        if not has_lyrics or quality_tier == "no_lyrics":
+            file_prefix = f"Cuộc sống chill {timestamp}"
+            target_folder_name = "outputs/no-lyrics"
+            target_folder = self.no_lyrics_folder
+        else:
+            lyric_title = get_first_line(full_lyrics, max_length=100)
+            safe_lyric = re.sub(r'[\\/*?:"<>|#]', "", lyric_title).strip() if lyric_title else ""
+            file_prefix = safe_lyric if safe_lyric else f"Cuộc sống chill {timestamp}"
+            if quality_tier == "standard":
+                target_folder_name = "outputs/standard"
+                target_folder = self.standard_folder
+            else:
+                target_folder_name = "outputs/substandard"
+                target_folder = self.substandard_folder
+
+        os.makedirs(target_folder, exist_ok=True)
+        existing_file_check = os.path.join(target_folder, f"{file_prefix}.mp4")
+        output_filename = (
+            f"{file_prefix}_{int(time.time() * 1000) % 10000}.mp4"
+            if os.path.exists(existing_file_check)
+            else f"{file_prefix}.mp4"
+        )
+        output_path = os.path.join(target_folder, output_filename)
+        return file_prefix, target_folder_name, target_folder, output_filename, output_path
+
+    def _generate_visual_assets(
+        self,
+        item_id: Any,
+        run_uid: str,
+        image_path: str,
+        full_lyrics: str,
+        has_lyrics: bool,
+        is_multi_image: bool,
+        image_paths: Optional[List[str]],
+        target_width: int = 1080,
+        target_height: int = 1920
+    ) -> Tuple[str, str, List[str]]:
+        """Generates single canvas or slideshow PNG frames inside outputs/temp/."""
+        os.makedirs(self.temp_folder, exist_ok=True)
+        temp_canvas_path = os.path.join(self.temp_folder, f"temp_canvas_{item_id}_{run_uid}.png")
+        temp_slide_paths: List[str] = []
+
+        if is_multi_image and image_paths and len(image_paths) >= 2:
+            canvas_mode = "slideshow"
+            for s_idx, sp in enumerate(image_paths):
+                slide_path = os.path.join(self.temp_folder, f"temp_slide_{item_id}_{run_uid}_{s_idx}.png")
+                with Image.open(sp) as simg:
+                    fitted = SlideshowService.fit_image_vertical(simg.convert('RGB'), target_width, target_height)
+                    if os.path.exists('logo-text.png'):
+                        try:
+                            with Image.open('logo-text.png') as logo_raw:
+                                logo_rgba = logo_raw.convert("RGBA")
+                                lw, lh = logo_rgba.size
+                                target_lw = 250
+                                target_lh = int(lh * (target_lw / lw))
+                                resized_logo = logo_rgba.resize((target_lw, target_lh), Image.Resampling.LANCZOS)
+                                fitted.paste(resized_logo, (target_width - target_lw - 100, 260), mask=resized_logo)
+                        except Exception:
+                            pass
+                    if has_lyrics and full_lyrics:
+                        try:
+                            lyric_pil = create_lyrics_image_pil(full_lyrics, img_width=target_width, target_height=target_height, font_size=30)
+                            lw, lh = lyric_pil.size
+                            pos_y = _compute_lyric_pos_y(target_height, lh)
+                            fitted.paste(lyric_pil, (0, pos_y), mask=lyric_pil)
+                        except Exception:
+                            pass
+                    fitted.save(slide_path, "PNG")
+                    temp_slide_paths.append(slide_path)
+            return canvas_mode, temp_canvas_path, temp_slide_paths
+
+        canvas_img = compose_full_canvas_pil(
+            image_path=image_path,
+            full_lyrics=full_lyrics if has_lyrics else None,
+            logo_path='logo-text.png',
+            target_width=target_width,
+            target_height=target_height
+        )
+        canvas_img.save(temp_canvas_path, "PNG")
+        return "static", temp_canvas_path, temp_slide_paths
 
     def get_prefetch_artifact(self, item_id: Any) -> Optional[Dict[str, Any]]:
         with self._prefetch_lock:
@@ -164,8 +380,8 @@ class RenderPipeline:
                 audio_path = artifact.get('temp_audio_path', '')
                 canvas_path = artifact.get('temp_canvas_path', '')
                 slide_paths = artifact.get('temp_slide_paths', [])
-                audio_ok = os.path.exists(audio_path)
-                canvas_ok = os.path.exists(canvas_path) or (bool(slide_paths) and os.path.exists(slide_paths[0]))
+                audio_ok = bool(audio_path and os.path.exists(audio_path) and os.path.getsize(audio_path) > 0)
+                canvas_ok = os.path.exists(canvas_path) or (bool(slide_paths) and all(os.path.exists(p) for p in slide_paths))
                 if audio_ok and canvas_ok:
                     return artifact
         return None
@@ -177,27 +393,22 @@ class RenderPipeline:
     def clear_prefetch(self, item_id: Optional[Any] = None):
         with self._prefetch_lock:
             if item_id is not None:
+                self._cancelled_prefetch_ids.add(item_id)
                 art = self._prefetch_cache.pop(item_id, None)
                 if art:
                     self._cleanup_prefetch_files(art)
             else:
                 for k, art in list(self._prefetch_cache.items()):
+                    self._cancelled_prefetch_ids.add(k)
                     self._cleanup_prefetch_files(art)
                 self._prefetch_cache.clear()
 
     def _cleanup_prefetch_files(self, artifact: Dict[str, Any]):
-        try:
-            ap = artifact.get('temp_audio_path')
-            if ap and os.path.exists(ap):
-                os.remove(ap)
-            cp = artifact.get('temp_canvas_path')
-            if cp and os.path.exists(cp):
-                os.remove(cp)
-            for sp in artifact.get('temp_slide_paths', []):
-                if sp and os.path.exists(sp):
-                    os.remove(sp)
-        except Exception:
-            pass
+        self._cleanup_temp_paths(
+            artifact.get('temp_audio_path'),
+            artifact.get('temp_canvas_path'),
+            *(artifact.get('temp_slide_paths', []) or [])
+        )
 
     def pre_fetch_item(
         self,
@@ -208,13 +419,10 @@ class RenderPipeline:
         image_paths: Optional[List[str]] = None
     ) -> Dict[str, Any]:
         """
-        Executes Stages 1 to 4 asynchronously for an upcoming queue item:
-        - Stage 1: Audio extraction -> temp_audio_<id>.mp3
-        - Stage 2: Speech transcription using warm in-memory Whisper singleton
-        - Stage 3: Lyric refinement with 15s timeout
-        - Stage 4: Pillow canvas generation -> temp_canvas_<id>.png or slide images
+        Executes Stages 1 to 4 asynchronously for an upcoming queue item inside outputs/temp/.
         """
         with self._prefetch_lock:
+            self._cancelled_prefetch_ids.discard(item_id)
             existing = self._prefetch_cache.get(item_id)
             if existing and existing.get('status') == 'ready':
                 audio_path = existing.get('temp_audio_path', '')
@@ -224,10 +432,12 @@ class RenderPipeline:
                     return existing
             self._prefetch_cache[item_id] = {'status': 'in_progress', 'started_at': time.time()}
 
+        run_uid = self._make_run_uid()
         video_name = os.path.basename(video_path)
         print(f"\n⚡ [Pre-fetch] Khởi chạy nạp trước B1-4 cho Video #{item_id}: {video_name}")
-        temp_audio_path = os.path.join(self.output_folder, f"temp_audio_{item_id}.mp3")
-        temp_canvas_path = os.path.join(self.output_folder, f"temp_canvas_{item_id}.png")
+        os.makedirs(self.temp_folder, exist_ok=True)
+        temp_audio_path = os.path.join(self.temp_folder, f"temp_audio_{item_id}_{run_uid}.mp3")
+        temp_canvas_path = os.path.join(self.temp_folder, f"temp_canvas_{item_id}_{run_uid}.png")
         temp_slide_paths: List[str] = []
         stage_durations: Dict[str, float] = {}
 
@@ -245,86 +455,44 @@ class RenderPipeline:
             audio_duration = float(video_clip_input.audio.duration)
             video_clip_input.audio.write_audiofile(temp_audio_path, codec='mp3', logger=None)
             video_clip_input.close()
-            s1_duration = time.time() - s1_start
-            stage_durations["audio_extraction"] = s1_duration
+            if not os.path.exists(temp_audio_path) or os.path.getsize(temp_audio_path) == 0:
+                raise FileNotFoundError(f"Không tạo được file âm thanh tạm: {temp_audio_path}")
+            stage_durations["audio_extraction"] = time.time() - s1_start
 
             # Stage 2: Whisper Transcription
             s2_start = time.time()
             raw_lyrics = extract_raw_lyrics(video_path) or ""
-            s2_duration = time.time() - s2_start
-            stage_durations["speech_transcription"] = s2_duration
+            stage_durations["speech_transcription"] = time.time() - s2_start
 
-            # Stage 3: Lyric Refinement
+            # Stage 3: Hybrid Lyric Refinement + Quality Gate
             s3_start = time.time()
             api_start = time.time()
-            full_lyrics, lyric_source = clean_lyrics_with_ai(raw_lyrics)
+            refined = refine_lyrics_hybrid(raw_lyrics)
             api_latency_ms = (time.time() - api_start) * 1000.0
 
-            has_lyrics = bool(lyric_source in ("AI", "Original") and full_lyrics and full_lyrics.strip())
-            timestamp = int(time.time())
+            full_lyrics = refined["full_lyrics"]
+            lyric_source = refined["lyric_source"]
+            quality_tier = refined["quality_tier"]
+            quality_report = refined["quality_report"]
+            has_lyrics = refined["has_lyrics"]
 
-            if has_lyrics:
-                lyric_title = get_first_line(full_lyrics, max_length=100)
-                safe_lyric = re.sub(r'[\\/*?:"<>|#]', "", lyric_title).strip() if lyric_title else ""
-                file_prefix = safe_lyric if safe_lyric else f"Cuộc sống chill {timestamp}"
-                target_folder_name = "outputs"
-                target_folder = self.output_folder
-            else:
-                file_prefix = f"Cuộc sống chill {timestamp}"
-                target_folder_name = "outputs-no-lyrics"
-                target_folder = self.no_lyrics_folder
-
-            existing_file_check = os.path.join(target_folder, f"{file_prefix}.mp4")
-            output_filename = f"{file_prefix}_{int(time.time() * 1000) % 10000}.mp4" if os.path.exists(existing_file_check) else f"{file_prefix}.mp4"
-            output_path = os.path.join(target_folder, output_filename)
-            s3_duration = time.time() - s3_start
-            stage_durations["lyric_refinement"] = s3_duration
+            file_prefix, target_folder_name, target_folder, output_filename, output_path = (
+                self._resolve_output_destination(has_lyrics, quality_tier, full_lyrics)
+            )
+            stage_durations["lyric_refinement"] = time.time() - s3_start
 
             # Stage 4: Visual Generation
             s4_start = time.time()
-            target_width = 1080
-            target_height = 1920
-            canvas_mode = "static"
-
-            if is_multi_image and image_paths and len(image_paths) >= 2:
-                canvas_mode = "slideshow"
-                for s_idx, sp in enumerate(image_paths):
-                    slide_path = os.path.join(self.output_folder, f"temp_slide_{item_id}_{s_idx}.png")
-                    with Image.open(sp) as simg:
-                        fitted = SlideshowService.fit_image_vertical(simg.convert('RGB'), target_width, target_height)
-                        if os.path.exists('logo-text.png'):
-                            try:
-                                with Image.open('logo-text.png') as logo_raw:
-                                    logo_rgba = logo_raw.convert("RGBA")
-                                    lw, lh = logo_rgba.size
-                                    target_lw = 250
-                                    target_lh = int(lh * (target_lw / lw))
-                                    resized_logo = logo_rgba.resize((target_lw, target_lh), Image.Resampling.LANCZOS)
-                                    fitted.paste(resized_logo, (target_width - target_lw - 100, 260), mask=resized_logo)
-                            except Exception:
-                                pass
-                        if has_lyrics and full_lyrics:
-                            try:
-                                lyric_pil = create_lyrics_image_pil(full_lyrics, img_width=target_width, target_height=target_height, font_size=30)
-                                lw, lh = lyric_pil.size
-                                pos_y = max(0, (target_height - lh) // 2)
-                                fitted.paste(lyric_pil, (0, pos_y), mask=lyric_pil)
-                            except Exception:
-                                pass
-                        fitted.save(slide_path, "PNG")
-                        temp_slide_paths.append(slide_path)
-            else:
-                canvas_img = compose_full_canvas_pil(
-                    image_path=image_path,
-                    full_lyrics=full_lyrics if has_lyrics else None,
-                    logo_path='logo-text.png',
-                    target_width=target_width,
-                    target_height=target_height
-                )
-                canvas_img.save(temp_canvas_path, "PNG")
-
-            s4_duration = time.time() - s4_start
-            stage_durations["visual_generation"] = s4_duration
+            canvas_mode, temp_canvas_path, temp_slide_paths = self._generate_visual_assets(
+                item_id=item_id,
+                run_uid=run_uid,
+                image_path=image_path,
+                full_lyrics=full_lyrics,
+                has_lyrics=has_lyrics,
+                is_multi_image=is_multi_image,
+                image_paths=image_paths
+            )
+            stage_durations["visual_generation"] = time.time() - s4_start
 
             artifact = {
                 "status": "ready",
@@ -334,7 +502,10 @@ class RenderPipeline:
                 "raw_lyrics": raw_lyrics,
                 "full_lyrics": full_lyrics,
                 "lyric_source": lyric_source,
+                "quality_tier": quality_tier,
+                "quality_report": quality_report,
                 "has_lyrics": has_lyrics,
+                "file_prefix": file_prefix,
                 "target_folder_name": target_folder_name,
                 "target_folder": target_folder,
                 "output_filename": output_filename,
@@ -348,14 +519,19 @@ class RenderPipeline:
             }
 
             with self._prefetch_lock:
+                if item_id in self._cancelled_prefetch_ids:
+                    self._cancelled_prefetch_ids.discard(item_id)
+                    self._cleanup_prefetch_files(artifact)
+                    return {"status": "cancelled", "item_id": item_id}
                 self._prefetch_cache[item_id] = artifact
 
-            print(f"⚡ [Pre-fetch] Hoàn tất nạp trước cho Video #{item_id}! Sẵn sàng mã hóa.")
+            print(f"⚡ [Pre-fetch] Hoàn tất nạp trước cho Video #{item_id} ({quality_tier} / {lyric_source})! Sẵn sàng mã hóa.")
             return artifact
 
         except Exception as ex:
             err_msg = str(ex)
             print(f"⚠️ [Pre-fetch] Lỗi khi nạp trước Video #{item_id}: {err_msg}")
+            self._cleanup_temp_paths(temp_audio_path, temp_canvas_path, *temp_slide_paths)
             with self._prefetch_lock:
                 self._prefetch_cache[item_id] = {
                     "status": "failed",
@@ -372,9 +548,7 @@ class RenderPipeline:
         is_multi_image: bool = False,
         image_paths: Optional[List[str]] = None
     ) -> threading.Thread:
-        """
-        Starts pre_fetch_item in a background daemon thread and tracks it.
-        """
+        """Starts pre_fetch_item in a background daemon thread and tracks it."""
         with self._prefetch_lock:
             existing_thread = self._prefetch_threads.get(item_id)
             if existing_thread and existing_thread.is_alive():
@@ -401,7 +575,7 @@ class RenderPipeline:
     ) -> Dict[str, Any]:
         """
         Execute full render sequence with granular stage timing and observer updates.
-        If item was pre-fetched, reuses prepared artifacts and jumps directly to Stage 5.
+        If item was pre-fetched, reuses prepared artifacts cleanly including file_prefix & quality_tier.
         """
         video_name = os.path.basename(video_path)
         input_size_mb = os.path.getsize(video_path) / (1024 * 1024) if os.path.exists(video_path) else 0.0
@@ -409,7 +583,20 @@ class RenderPipeline:
         stage_durations: Dict[str, float] = {}
         api_latency_ms = 0.0
         start_pipeline_time = time.time()
-        temp_audio_path = os.path.join(self.output_folder, f"temp_audio_{item_id}.mp3")
+        run_uid = self._make_run_uid()
+
+        os.makedirs(self.temp_folder, exist_ok=True)
+        temp_audio_path = os.path.join(self.temp_folder, f"temp_audio_{item_id}_{run_uid}.mp3")
+        temp_canvas_path = os.path.join(self.temp_folder, f"temp_canvas_{item_id}_{run_uid}.png")
+        temp_slide_paths: List[str] = []
+        temp_moviepy_audio = os.path.join(self.temp_folder, f"temp_moviepy_{item_id}_{run_uid}.m4a")
+
+        # Safe fallback initialization preventing any UnboundLocalError across paths
+        file_prefix = os.path.splitext(video_name)[0] or f"Video_{item_id}"
+        lyric_source = "None"
+        quality_tier = "no_lyrics"
+        has_lyrics = False
+        full_lyrics = ""
         current_stage = "audio_extraction"
 
         def notify(stage: str, status: str, err: Optional[str] = None):
@@ -428,30 +615,43 @@ class RenderPipeline:
                 print(f"⏳ Đang chờ hoàn tất nạp trước cho Video #{item_id}...")
                 prefetch_thread.join(timeout=30)
 
-            prefetched = self.get_prefetch_artifact(item_id)
+            prefetched = self.pop_prefetch_artifact(item_id)
+            if prefetched:
+                # Re-validate existence right after popping atomically
+                p_audio = prefetched.get('temp_audio_path', '')
+                p_canvas = prefetched.get('temp_canvas_path', '')
+                p_slides = prefetched.get('temp_slide_paths', []) or []
+                audio_ok = bool(p_audio and os.path.exists(p_audio) and os.path.getsize(p_audio) > 0)
+                canvas_ok = os.path.exists(p_canvas) or (bool(p_slides) and all(os.path.exists(p) for p in p_slides))
+                if not (prefetched.get('status') == 'ready' and audio_ok and canvas_ok):
+                    self._cleanup_prefetch_files(prefetched)
+                    prefetched = None
+
             pipelined = False
+            target_width = 1080
+            target_height = 1920
 
             if prefetched:
-                self.pop_prefetch_artifact(item_id)
                 pipelined = True
                 print(f"⚡ Tái sử dụng dữ liệu nạp trước (Pipelined) cho Video #{item_id}! Bỏ qua B1-4.")
                 audio_duration = prefetched['audio_duration']
                 temp_audio_path = prefetched['temp_audio_path']
                 raw_lyrics = prefetched['raw_lyrics']
                 full_lyrics = prefetched['full_lyrics']
-                lyric_source = prefetched['lyric_source']
+                lyric_source = prefetched.get('lyric_source', 'Code')
+                quality_tier = prefetched.get('quality_tier', 'standard' if prefetched.get('has_lyrics') else 'no_lyrics')
                 has_lyrics = prefetched['has_lyrics']
                 target_folder_name = prefetched['target_folder_name']
                 target_folder = prefetched['target_folder']
                 output_filename = prefetched['output_filename']
                 output_path = prefetched['output_path']
+                file_prefix = prefetched.get('file_prefix') or os.path.splitext(output_filename)[0]
                 canvas_mode = prefetched['canvas_mode']
                 temp_canvas_path = prefetched['temp_canvas_path']
                 temp_slide_paths = prefetched.get('temp_slide_paths', [])
                 stage_durations.update(prefetched.get('stage_durations', {}))
                 api_latency_ms = prefetched.get('api_latency_ms', 0.0)
 
-                # Instant progress transition through stages 1 to 4
                 notify("audio_extraction", "active")
                 notify("audio_extraction", "completed")
                 notify("speech_transcription", "active")
@@ -462,7 +662,7 @@ class RenderPipeline:
                 notify("visual_generation", "completed")
             else:
                 # -----------------------------------------------------------------
-                # STAGE 1: Audio Extraction
+                # STAGE 1: Audio Extraction -> outputs/temp/
                 # -----------------------------------------------------------------
                 s1_start = time.time()
                 notify("audio_extraction", "active")
@@ -471,6 +671,7 @@ class RenderPipeline:
                 if not os.path.exists(video_path):
                     raise FileNotFoundError(f"Video nguồn không còn tồn tại: {video_path}")
 
+                os.makedirs(self.temp_folder, exist_ok=True)
                 video_clip_input = VideoFileClip(video_path)
                 if video_clip_input.audio is None:
                     video_clip_input.close()
@@ -480,8 +681,10 @@ class RenderPipeline:
                 video_clip_input.audio.write_audiofile(temp_audio_path, codec='mp3', logger=None)
                 video_clip_input.close()
 
-                s1_duration = time.time() - s1_start
-                stage_durations["audio_extraction"] = s1_duration
+                if not os.path.exists(temp_audio_path) or os.path.getsize(temp_audio_path) == 0:
+                    raise FileNotFoundError(f"Không trích xuất được file âm thanh tạm: {temp_audio_path}")
+
+                stage_durations["audio_extraction"] = time.time() - s1_start
                 notify("audio_extraction", "completed")
 
                 # -----------------------------------------------------------------
@@ -493,97 +696,57 @@ class RenderPipeline:
 
                 raw_lyrics = extract_raw_lyrics(video_path) or ""
 
-                s2_duration = time.time() - s2_start
-                stage_durations["speech_transcription"] = s2_duration
+                stage_durations["speech_transcription"] = time.time() - s2_start
                 notify("speech_transcription", "completed")
 
                 # -----------------------------------------------------------------
-                # STAGE 3: Lyric Refinement (Gemini AI)
+                # STAGE 3: Hybrid Lyric Refinement + Quality Gate
                 # -----------------------------------------------------------------
                 s3_start = time.time()
                 notify("lyric_refinement", "active")
 
                 api_call_start = time.time()
-                full_lyrics, lyric_source = clean_lyrics_with_ai(raw_lyrics)
+                refined = refine_lyrics_hybrid(raw_lyrics)
                 api_latency_ms = (time.time() - api_call_start) * 1000.0
 
-                has_lyrics = bool(lyric_source in ("AI", "Original") and full_lyrics and full_lyrics.strip())
-                timestamp = int(time.time())
+                full_lyrics = refined["full_lyrics"]
+                lyric_source = refined["lyric_source"]
+                quality_tier = refined["quality_tier"]
+                has_lyrics = refined["has_lyrics"]
 
-                if has_lyrics:
-                    lyric_title = get_first_line(full_lyrics, max_length=100)
-                    safe_lyric = re.sub(r'[\\/*?:"<>|#]', "", lyric_title).strip() if lyric_title else ""
-                    file_prefix = safe_lyric if safe_lyric else f"Cuộc sống chill {timestamp}"
-                    target_folder_name = "outputs"
-                    target_folder = self.output_folder
-                else:
-                    file_prefix = f"Cuộc sống chill {timestamp}"
-                    target_folder_name = "outputs-no-lyrics"
-                    target_folder = self.no_lyrics_folder
+                file_prefix, target_folder_name, target_folder, output_filename, output_path = (
+                    self._resolve_output_destination(has_lyrics, quality_tier, full_lyrics)
+                )
+                print(f"[3/6] ✨ Lyrics ({lyric_source} -> {quality_tier}): \"{file_prefix}\"")
 
-                existing_file_check = os.path.join(target_folder, f"{file_prefix}.mp4")
-                output_filename = f"{file_prefix}_{int(time.time() * 1000) % 10000}.mp4" if os.path.exists(existing_file_check) else f"{file_prefix}.mp4"
-                output_path = os.path.join(target_folder, output_filename)
-                print(f"[3/6] ✨ Xử lý lyrics: \"{file_prefix}\" ({'🎵 Có lyrics' if has_lyrics else '🔇 Không lời'})")
-
-                s3_duration = time.time() - s3_start
-                stage_durations["lyric_refinement"] = s3_duration
+                stage_durations["lyric_refinement"] = time.time() - s3_start
                 notify("lyric_refinement", "completed")
 
                 # -----------------------------------------------------------------
-                # STAGE 4: Visual Generation (Pillow Canvas & Overlays)
+                # STAGE 4: Visual Generation -> outputs/temp/
                 # -----------------------------------------------------------------
                 s4_start = time.time()
                 notify("visual_generation", "active")
                 print(f"[4/6] 🎨 Ghép hình ảnh & canvas {'lyrics' if has_lyrics else '(không có lyrics)'}...")
 
-                target_width = 1080
-                target_height = 1920
-                temp_canvas_path = os.path.join(self.output_folder, f"temp_canvas_{item_id}.png")
-                temp_slide_paths = []
-                canvas_mode = "static"
+                canvas_mode, temp_canvas_path, temp_slide_paths = self._generate_visual_assets(
+                    item_id=item_id,
+                    run_uid=run_uid,
+                    image_path=image_path,
+                    full_lyrics=full_lyrics,
+                    has_lyrics=has_lyrics,
+                    is_multi_image=is_multi_image,
+                    image_paths=image_paths,
+                    target_width=target_width,
+                    target_height=target_height
+                )
 
-                if is_multi_image and image_paths and len(image_paths) >= 2:
-                    canvas_mode = "slideshow"
-                    print(f"[4/6] 🎬 Ghép slideshow {len(image_paths)} ảnh chuyển động mượt...")
-                    for s_idx, sp in enumerate(image_paths):
-                        slide_path = os.path.join(self.output_folder, f"temp_slide_{item_id}_{s_idx}.png")
-                        with Image.open(sp) as simg:
-                            fitted = SlideshowService.fit_image_vertical(simg.convert('RGB'), target_width, target_height)
-                            if os.path.exists('logo-text.png'):
-                                try:
-                                    with Image.open('logo-text.png') as logo_raw:
-                                        logo_rgba = logo_raw.convert("RGBA")
-                                        lw, lh = logo_rgba.size
-                                        target_lw = 250
-                                        target_lh = int(lh * (target_lw / lw))
-                                        resized_logo = logo_rgba.resize((target_lw, target_lh), Image.Resampling.LANCZOS)
-                                        fitted.paste(resized_logo, (target_width - target_lw - 100, 260), mask=resized_logo)
-                                except Exception:
-                                    pass
-                            if has_lyrics and full_lyrics:
-                                try:
-                                    lyric_pil = create_lyrics_image_pil(full_lyrics, img_width=target_width, target_height=target_height, font_size=30)
-                                    lw, lh = lyric_pil.size
-                                    pos_y = max(0, (target_height - lh) // 2)
-                                    fitted.paste(lyric_pil, (0, pos_y), mask=lyric_pil)
-                                except Exception:
-                                    pass
-                            fitted.save(slide_path, "PNG")
-                            temp_slide_paths.append(slide_path)
-                else:
-                    canvas_img = compose_full_canvas_pil(
-                        image_path=image_path,
-                        full_lyrics=full_lyrics if has_lyrics else None,
-                        logo_path='logo-text.png',
-                        target_width=target_width,
-                        target_height=target_height
-                    )
-                    canvas_img.save(temp_canvas_path, "PNG")
-
-                s4_duration = time.time() - s4_start
-                stage_durations["visual_generation"] = s4_duration
+                stage_durations["visual_generation"] = time.time() - s4_start
                 notify("visual_generation", "completed")
+
+            # Verify temp_audio_path integrity right before Stage 5
+            if not os.path.exists(temp_audio_path) or os.path.getsize(temp_audio_path) == 0:
+                raise FileNotFoundError(f"Thiếu file âm thanh tạm trước khi mã hóa: {temp_audio_path}")
 
             # -----------------------------------------------------------------
             # STAGE 5: Media Encoding (High-Speed Direct FFmpeg)
@@ -611,6 +774,9 @@ class RenderPipeline:
                     )
             except Exception as ffmpeg_err:
                 print(f"⚠️ Native FFmpeg error: {ffmpeg_err}, chuyển sang MoviePy fallback...")
+                if not os.path.exists(temp_audio_path):
+                    raise FileNotFoundError(f"Không tìm thấy file âm thanh để fallback MoviePy: {temp_audio_path}")
+
                 bg_clip = ColorClip(size=(target_width, target_height), color=(0, 0, 0))
                 try:
                     bg_clip = bg_clip.with_duration(audio_duration)
@@ -672,16 +838,18 @@ class RenderPipeline:
 
                 if has_lyrics and full_lyrics:
                     try:
-                        lyric_array = create_lyrics_image_transparent(full_lyrics, img_width=target_width, font_size=30)
+                        lyric_array = create_lyrics_image_transparent(full_lyrics, img_width=target_width, target_height=target_height, font_size=30)
+                        lh = lyric_array.shape[0]
+                        pos_y = _compute_lyric_pos_y(target_height, lh)
                         lyric_clip = ImageClip(lyric_array)
                         try:
                             lyric_clip = lyric_clip.with_duration(audio_duration)
                         except AttributeError:
                             lyric_clip.duration = audio_duration
                         try:
-                            lyric_clip = lyric_clip.with_position(('left', 'center'))
+                            lyric_clip = lyric_clip.with_position((0, pos_y))
                         except AttributeError:
-                            lyric_clip.position = ('left', 'center')
+                            lyric_clip.position = (0, pos_y)
                         clips_to_composite.append(lyric_clip)
                     except Exception as ex:
                         print(f"⚠️ Lyrics overlay warning: {ex}")
@@ -705,13 +873,14 @@ class RenderPipeline:
                     audio_codec='aac',
                     preset='ultrafast',
                     threads=4,
+                    temp_audiofile=temp_moviepy_audio,
+                    remove_temp=True,
                     logger=None
                 )
                 final_clip.close()
                 audio_clip.close()
 
-            s5_duration = time.time() - s5_start
-            stage_durations["media_encoding"] = s5_duration
+            stage_durations["media_encoding"] = time.time() - s5_start
             notify("media_encoding", "completed")
 
             # -----------------------------------------------------------------
@@ -735,24 +904,7 @@ class RenderPipeline:
             except Exception as bm_err:
                 print(f"⚠️ Bookmark persistence warning: {bm_err}")
 
-            if os.path.exists(temp_audio_path):
-                try:
-                    os.remove(temp_audio_path)
-                except Exception:
-                    pass
-
-            if os.path.exists(temp_canvas_path):
-                try:
-                    os.remove(temp_canvas_path)
-                except Exception:
-                    pass
-
-            for sp in temp_slide_paths:
-                if os.path.exists(sp):
-                    try:
-                        os.remove(sp)
-                    except Exception:
-                        pass
+            self._cleanup_temp_paths(temp_audio_path, temp_canvas_path, temp_moviepy_audio, *temp_slide_paths)
 
             if os.path.exists(video_path):
                 try:
@@ -768,6 +920,8 @@ class RenderPipeline:
                 'title': file_prefix,
                 'path': os.path.abspath(output_path),
                 'output_folder': target_folder_name,
+                'quality_tier': quality_tier,
+                'lyric_source': lyric_source,
                 'has_lyrics': has_lyrics,
                 'created_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
                 'status': 'Chờ duyệt'
@@ -775,12 +929,9 @@ class RenderPipeline:
             video_db.insert(0, video_record)
             save_video_db(video_db)
 
-            s6_duration = time.time() - s6_start
-            stage_durations["finalization"] = s6_duration
-
+            stage_durations["finalization"] = time.time() - s6_start
             total_pipeline_duration = time.time() - start_pipeline_time
 
-            # Record telemetry
             telemetry_manager.record_render(
                 video_name=video_name,
                 input_duration_s=audio_duration,
@@ -802,6 +953,8 @@ class RenderPipeline:
                 "success": True,
                 "output_file": output_filename,
                 "output_folder": target_folder_name,
+                "quality_tier": quality_tier,
+                "lyric_source": lyric_source,
                 "has_lyrics": has_lyrics,
                 "output_path": os.path.abspath(output_path),
                 "duration_s": total_pipeline_duration,
@@ -814,14 +967,8 @@ class RenderPipeline:
             notify(current_stage, "failed", err_msg)
             progress_manager.fail_item(item_id, current_stage, err_msg)
 
-            # Clean up temp audio if created
-            if os.path.exists(temp_audio_path):
-                try:
-                    os.remove(temp_audio_path)
-                except Exception:
-                    pass
+            self._cleanup_temp_paths(temp_audio_path, temp_canvas_path, temp_moviepy_audio, *temp_slide_paths)
 
-            # Record failed telemetry if audio_duration known
             try:
                 total_failed_duration = time.time() - start_pipeline_time
                 telemetry_manager.record_render(

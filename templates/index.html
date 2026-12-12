@@ -663,6 +663,19 @@
             font-weight: 600;
         }
 
+        .badge-substandard {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            background: rgba(249, 115, 22, 0.16);
+            color: #fdba74;
+            border: 1px solid rgba(249, 115, 22, 0.4);
+            border-radius: 10px;
+            padding: 2px 7px;
+            font-size: 10px;
+            font-weight: 600;
+        }
+
         .progress-bar-wrapper {
             width: 100%;
             background-color: rgba(255, 255, 255, 0.08);
@@ -1838,20 +1851,28 @@
                 // Cột 4: Thành phẩm
                 let col4Html = `<td><div id="result-${item.id}" style="color: var(--text-muted); font-size: 12px;">Chưa xử lý</div></td>`;
                 if (isCompleted && item.output_file) {
-                    const videoUrl = `/${item.output_folder || 'outputs'}/${item.output_file}`;
-                    const downloadUrl = (item.output_folder === 'outputs-no-lyrics')
-                        ? `/download/no-lyrics/${item.output_file}`
-                        : `/download/${item.output_file}`;
-                    const badgeHtml = item.has_lyrics
-                        ? `<span class="badge-lyrics"><i class="fa-solid fa-music"></i> Có lyrics</span>`
-                        : `<span class="badge-no-lyrics"><i class="fa-solid fa-volume-xmark"></i> Không lời</span>`;
+                    const folder = item.output_folder || 'outputs/standard';
+                    let downloadUrl = item.download_url || encodeUrlPath('download', item.output_file);
+                    if (!item.download_url) {
+                        if (folder.startsWith('outputs/')) {
+                            downloadUrl = encodeUrlPath('download', folder.slice('outputs/'.length), item.output_file);
+                        } else if (folder === 'outputs-no-lyrics') {
+                            downloadUrl = encodeUrlPath('download', 'no-lyrics', item.output_file);
+                        }
+                    }
+                    let badgeHtml = `<span class="badge-lyrics"><i class="fa-solid fa-music"></i> Lyrics đạt chuẩn</span>`;
+                    if (!item.has_lyrics || item.quality_tier === 'no_lyrics' || folder === 'outputs/no-lyrics' || folder === 'outputs-no-lyrics') {
+                        badgeHtml = `<span class="badge-no-lyrics"><i class="fa-solid fa-volume-xmark"></i> Không lời</span>`;
+                    } else if (item.quality_tier === 'substandard' || folder === 'outputs/substandard') {
+                        badgeHtml = `<span class="badge-substandard"><i class="fa-solid fa-triangle-exclamation"></i> Lyrics chưa chuẩn</span>`;
+                    }
 
                     col4Html = `
                         <td>
                             <div id="result-${item.id}">
                                 <div style="display: flex; flex-direction: column; gap: 6px;">
                                     <div>${badgeHtml}</div>
-                                    <button class="btn btn-sm" onclick="openMediaModal('video', '${videoUrl}', '${item.output_file}')">
+                                    <button class="btn btn-sm" onclick="openResultVideo(${item.id})">
                                         <i class="fa-solid fa-play"></i> Xem video
                                     </button>
                                     <a href="${downloadUrl}" target="_blank" style="color: #34d399; font-weight: 600; font-size: 11px; text-decoration: none;">
@@ -2791,8 +2812,12 @@
                         item.status = 'Hoàn thành';
                         item.is_locked = true;
                         item.has_lyrics = data.has_lyrics;
+                        item.quality_tier = data.quality_tier;
+                        item.lyric_source = data.lyric_source;
                         item.output_file = data.output_file;
                         item.output_folder = data.output_folder;
+                        item.video_url = data.video_url;
+                        item.download_url = data.download_url;
                         if (data.bookmark_stats) {
                             updateBookmarkStatsUI(data.bookmark_stats);
                         }
@@ -2828,19 +2853,27 @@
                             }
                         });
 
-                        const videoUrl = data.video_url || `/${data.output_folder || 'outputs'}/${data.output_file}`;
-                        const downloadUrl = (data.output_folder === 'outputs-no-lyrics')
-                            ? `/download/no-lyrics/${data.output_file}`
-                            : `/download/${data.output_file}`;
+                        const folder = data.output_folder || 'outputs/standard';
+                        let downloadUrl = data.download_url || encodeUrlPath('download', data.output_file);
+                        if (!data.download_url) {
+                            if (folder.startsWith('outputs/')) {
+                                downloadUrl = encodeUrlPath('download', folder.slice('outputs/'.length), data.output_file);
+                            } else if (folder === 'outputs-no-lyrics') {
+                                downloadUrl = encodeUrlPath('download', 'no-lyrics', data.output_file);
+                            }
+                        }
 
-                        const badgeHtml = data.has_lyrics
-                            ? `<span class="badge-lyrics"><i class="fa-solid fa-music"></i> Có lyrics</span>`
-                            : `<span class="badge-no-lyrics"><i class="fa-solid fa-volume-xmark"></i> Không lời</span>`;
+                        let badgeHtml = `<span class="badge-lyrics"><i class="fa-solid fa-music"></i> Lyrics đạt chuẩn</span>`;
+                        if (!data.has_lyrics || data.quality_tier === 'no_lyrics' || folder === 'outputs/no-lyrics') {
+                            badgeHtml = `<span class="badge-no-lyrics"><i class="fa-solid fa-volume-xmark"></i> Không lời</span>`;
+                        } else if (data.quality_tier === 'substandard' || folder === 'outputs/substandard') {
+                            badgeHtml = `<span class="badge-substandard"><i class="fa-solid fa-triangle-exclamation"></i> Lyrics chưa chuẩn</span>`;
+                        }
 
                         document.getElementById(`result-${item.id}`).innerHTML = `
                             <div style="display: flex; flex-direction: column; gap: 6px;">
                                 <div>${badgeHtml}</div>
-                                <button class="btn btn-sm" onclick="openMediaModal('video', '${videoUrl}', '${data.output_file}')">
+                                <button class="btn btn-sm" onclick="openResultVideo(${item.id})">
                                     <i class="fa-solid fa-play"></i> Xem video
                                 </button>
                                 <a href="${downloadUrl}" target="_blank" style="color: #34d399; font-weight: 600; font-size: 11px; text-decoration: none;">
@@ -2900,6 +2933,25 @@
         }
 
         // --- MEDIA MODAL LIGHTBOX CONTROLS ---
+        function encodeUrlPath(...parts) {
+            const segs = [];
+            for (const p of parts) {
+                if (!p) continue;
+                for (const s of String(p).replace(/\\/g, '/').split('/')) {
+                    if (s) segs.push(encodeURIComponent(s));
+                }
+            }
+            return '/' + segs.join('/');
+        }
+
+        function openResultVideo(itemId) {
+            const item = rawQueueData.find(x => x.id === itemId);
+            if (!item || !item.output_file) return;
+            const folder = item.output_folder || 'outputs/standard';
+            const videoUrl = item.video_url || encodeUrlPath(folder, item.output_file);
+            openMediaModal('video', videoUrl, item.output_file);
+        }
+
         function openMediaModal(type, url, title) {
             const modal = document.getElementById('mediaModal');
             const titleEl = document.getElementById('mediaModalTitle');

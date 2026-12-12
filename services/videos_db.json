@@ -1,5 +1,137 @@
 [
     {
+        "id": "vid_1797053564519",
+        "filename": "Chẳng lòng giữ tiền giữ tông Trộn đời. Một câu hứa thân trong em thôi Mặc.mp4",
+        "title": "Chẳng lòng giữ tiền giữ tông Trộn đời. Một câu hứa thân trong em thôi Mặc",
+        "path": "D:\\Code\\tools\\tiktok_auto_render_tool\\outputs\\standard\\Chẳng lòng giữ tiền giữ tông Trộn đời. Một câu hứa thân trong em thôi Mặc.mp4",
+        "output_folder": "outputs/standard",
+        "quality_tier": "standard",
+        "lyric_source": "Code",
+        "has_lyrics": true,
+        "created_at": "2026-12-12 12:32:44",
+        "status": "Chờ duyệt"
+    },
+    {
+        "id": "vid_1797053393119",
+        "filename": "Bởi vì ai nói gì nói chứ tu. Mai mắng là cái mặt của tu này.mp4",
+        "title": "Bởi vì ai nói gì nói chứ tu. Mai mắng là cái mặt của tu này",
+        "path": "D:\\Code\\tools\\tiktok_auto_render_tool\\outputs\\standard\\Bởi vì ai nói gì nói chứ tu. Mai mắng là cái mặt của tu này.mp4",
+        "output_folder": "outputs/standard",
+        "quality_tier": "standard",
+        "lyric_source": "Code",
+        "has_lyrics": true,
+        "created_at": "2026-12-12 12:29:53",
+        "status": "Chờ duyệt"
+    },
+    {
+        "id": "vid_1797053346189",
+        "filename": "Bỏ lại sau cô gấp bao lắm. Vỡ đẹp xinh anh cũng không cần Têm.mp4",
+        "title": "Bỏ lại sau cô gấp bao lắm. Vỡ đẹp xinh anh cũng không cần Têm",
+        "path": "D:\\Code\\tools\\tiktok_auto_render_tool\\outputs\\standard\\Bỏ lại sau cô gấp bao lắm. Vỡ đẹp xinh anh cũng không cần Têm.mp4",
+        "output_folder": "outputs/standard",
+        "quality_tier": "standard",
+        "lyric_source": "Code",
+        "has_lyrics": true,
+        "created_at": "2026-12-12 12:29:06",
+        "status": "Chờ duyệt"
+    },
+    {
+        "id": "vid_1797053311768",
+        "filename": "Tình yên trong cuộc sống chẳng ở đâu. Ra Là hạt mưa nhẹ dưới phía trước.mp4",
+        "title": "Tình yên trong cuộc sống chẳng ở đâu. Ra Là hạt mưa nhẹ dưới phía trước",
+        "path": "D:\\Code\\tools\\tiktok_auto_render_tool\\outputs\\standard\\Tình yên trong cuộc sống chẳng ở đâu. Ra Là hạt mưa nhẹ dưới phía trước.mp4",
+        "output_folder": "outputs/standard",
+        "quality_tier": "standard",
+        "lyric_source": "Code",
+        "has_lyrics": true,
+        "created_at": "2026-12-12 12:28:31",
+        "status": "Chờ duyệt"
+    },
+    {
+        "id": "vid_1797053204948",
+        "filename": "Bên em bao lâu. Rồi mọi người bị thương em trở mắt.mp4",
+        "title": "Bên em bao lâu. Rồi mọi người bị thương em trở mắt",
+        "path": "D:\\Code\\tools\\tiktok_auto_render_tool\\outputs\\standard\\Bên em bao lâu. Rồi mọi người bị thương em trở mắt.mp4",
+        "output_folder": "outputs/standard",
+        "quality_tier": "standard",
+        "lyric_source": "Code",
+        "has_lyrics": true,
+        "created_at": "2026-12-12 12:26:44",
+        "status": "Chờ duyệt"
+    },
+    {
+        "id": "vid_1797053175435",
+        "filename": "Cuộc sống chill 1797053150.mp4",
+        "title": "Cuộc sống chill 1797053150",
+        "path": "D:\\Code\\tools\\tiktok_auto_render_tool\\outputs\\no-lyrics\\Cuộc sống chill 1797053150.mp4",
+        "output_folder": "outputs/no-lyrics",
+        "quality_tier": "no_lyrics",
+        "lyric_source": "None",
+        "has_lyrics": false,
+        "created_at": "2026-12-12 12:26:15",
+        "status": "Chờ duyệt"
+    },
+    {
+        "id": "vid_1796656666615",
+        "filename": "Bao nhiêu mua được tình yêu,. bấy nhiều đêm mua lòng Người.mp4",
+        "title": "Bao nhiêu mua được tình yêu,. bấy nhiều đêm mua lòng Người",
+        "path": "D:\\Code\\tools\\tiktok_auto_render_tool\\outputs\\Bao nhiêu mua được tình yêu,. bấy nhiều đêm mua lòng Người.mp4",
+        "output_folder": "outputs",
+        "has_lyrics": true,
+        "created_at": "2026-12-07 22:17:46",
+        "status": "Chờ duyệt"
+    },
+    {
+        "id": "vid_1796641305481",
+        "filename": "Anh một miết chương, anh vào cho đồ, môi mình môi ta Anh một miết chương, mong một chiếc cầu, bao....mp4",
+        "title": "Anh một miết chương, anh vào cho đồ, môi mình môi ta Anh một miết chương, mong một chiếc cầu, bao...",
+        "path": "D:\\Code\\tools\\tiktok_auto_render_tool\\outputs\\Anh một miết chương, anh vào cho đồ, môi mình môi ta Anh một miết chương, mong một chiếc cầu, bao....mp4",
+        "output_folder": "outputs",
+        "has_lyrics": true,
+        "created_at": "2026-12-07 18:01:45",
+        "status": "Chờ duyệt"
+    },
+    {
+        "id": "vid_1796641050528",
+        "filename": "Ai ai sao chẳng thương nhau Chịu mưa rơi người buồn cánh tay xa rơi Vậy là mình buồn tay thật sao....mp4",
+        "title": "Ai ai sao chẳng thương nhau Chịu mưa rơi người buồn cánh tay xa rơi Vậy là mình buồn tay thật sao...",
+        "path": "D:\\Code\\tools\\tiktok_auto_render_tool\\outputs\\Ai ai sao chẳng thương nhau Chịu mưa rơi người buồn cánh tay xa rơi Vậy là mình buồn tay thật sao....mp4",
+        "output_folder": "outputs",
+        "has_lyrics": true,
+        "created_at": "2026-12-07 17:57:30",
+        "status": "Chờ duyệt"
+    },
+    {
+        "id": "vid_1796640877411",
+        "filename": "Xong sai cáo coc with the sai con We po far away and now shan Bơi đi cùng nhau con đừng mại mọi sao....mp4",
+        "title": "Xong sai cáo coc with the sai con We po far away and now shan Bơi đi cùng nhau con đừng mại mọi sao...",
+        "path": "D:\\Code\\tools\\tiktok_auto_render_tool\\outputs\\Xong sai cáo coc with the sai con We po far away and now shan Bơi đi cùng nhau con đừng mại mọi sao....mp4",
+        "output_folder": "outputs",
+        "has_lyrics": true,
+        "created_at": "2026-12-07 17:54:37",
+        "status": "Chờ duyệt"
+    },
+    {
+        "id": "vid_1796640624384",
+        "filename": "Ai băng qua đời tôi dạch một vết ngang lương trời Lấy kỳ yức xé đôi gấp duyên ta thành hai lôi Ai....mp4",
+        "title": "Ai băng qua đời tôi dạch một vết ngang lương trời Lấy kỳ yức xé đôi gấp duyên ta thành hai lôi Ai...",
+        "path": "D:\\Code\\tools\\tiktok_auto_render_tool\\outputs\\Ai băng qua đời tôi dạch một vết ngang lương trời Lấy kỳ yức xé đôi gấp duyên ta thành hai lôi Ai....mp4",
+        "output_folder": "outputs",
+        "has_lyrics": true,
+        "created_at": "2026-12-07 17:50:24",
+        "status": "Chờ duyệt"
+    },
+    {
+        "id": "vid_1796640462613",
+        "filename": "Nhưng thần tıyoruz vào raISTINCT săn.mp4",
+        "title": "Nhưng thần tıyoruz vào raISTINCT săn",
+        "path": "D:\\Code\\tools\\tiktok_auto_render_tool\\outputs\\Nhưng thần tıyoruz vào raISTINCT săn.mp4",
+        "output_folder": "outputs",
+        "has_lyrics": true,
+        "created_at": "2026-12-07 17:47:42",
+        "status": "Chờ duyệt"
+    },
+    {
         "id": "vid_1795614583081",
         "filename": "Hãy chì còn nói nhớ thương đầy vơ Em ơi đêm nay, vâng chẳng kia như chứng minh Tình đổi ta hôn..._5605.mp4",
         "title": "Hãy chì còn nói nhớ thương đầy vơ Em ơi đêm nay, vâng chẳng kia như chứng minh Tình đổi ta hôn...",

@@ -2,7 +2,7 @@ import json
 import os
 from typing import Dict, Tuple
 
-CONFIG_FILE = 'config.json'
+CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'config.json')
 
 
 class ConfigService:

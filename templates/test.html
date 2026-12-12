@@ -319,6 +319,18 @@
             border: 1px solid rgba(245, 158, 11, 0.4);
         }
 
+        .badge-code {
+            background: rgba(16, 185, 129, 0.2);
+            color: #6ee7b7;
+            border: 1px solid rgba(16, 185, 129, 0.4);
+        }
+
+        .badge-substandard {
+            background: rgba(249, 115, 22, 0.18);
+            color: #fdba74;
+            border: 1px solid rgba(249, 115, 22, 0.4);
+        }
+
         .badge-none {
             background: rgba(100, 116, 139, 0.2);
             color: #94a3b8;
@@ -751,7 +763,7 @@
                 // Cột 3: Kết Quả Lyrics
                 let col3Content = `<span style="color: var(--text-muted); font-size: 12px;">Chưa kiểm thử</span>`;
                 if (item.status === 'Hoàn thành') {
-                    const badge = getSourceBadge(item.lyric_source);
+                    const badge = getSourceBadge(item.lyric_source, item.quality_tier);
                     col3Content = `
                         <div style="display: flex; flex-direction: column; gap: 4px;">
                             <div>${badge}</div>
@@ -798,11 +810,19 @@
             return '<i class="fa-regular fa-clock"></i>';
         }
 
-        function getSourceBadge(source) {
+        function getSourceBadge(source, qualityTier) {
+            let tierHtml = '';
+            if (qualityTier === 'standard') {
+                tierHtml = ' <span class="badge-source badge-code"><i class="fa-solid fa-check"></i> Đạt chuẩn</span>';
+            } else if (qualityTier === 'substandard') {
+                tierHtml = ' <span class="badge-source badge-substandard"><i class="fa-solid fa-triangle-exclamation"></i> Chưa chuẩn</span>';
+            }
             if (source === 'AI') {
-                return '<span class="badge-source badge-ai"><i class="fa-solid fa-wand-magic-sparkles"></i> AI Refined</span>';
+                return `<span class="badge-source badge-ai"><i class="fa-solid fa-wand-magic-sparkles"></i> AI Refined</span>${tierHtml}`;
+            } else if (source === 'Code') {
+                return `<span class="badge-source badge-code"><i class="fa-solid fa-code"></i> Code Formatter</span>${tierHtml}`;
             } else if (source === 'Original') {
-                return '<span class="badge-source badge-original"><i class="fa-solid fa-file-lines"></i> Lời gốc (Whisper)</span>';
+                return `<span class="badge-source badge-original"><i class="fa-solid fa-file-lines"></i> Lời gốc</span>${tierHtml}`;
             }
             return '<span class="badge-source badge-none"><i class="fa-solid fa-volume-xmark"></i> Không lời</span>';
         }
@@ -850,6 +870,7 @@
                     item.raw_lyrics = data.raw_lyrics || '';
                     item.refined_lyrics = data.refined_lyrics || '';
                     item.lyric_source = data.lyric_source || 'None';
+                    item.quality_tier = data.quality_tier || (data.has_lyrics ? 'standard' : 'no_lyrics');
                     item.first_line = data.first_line || '';
                     item.processing_time_s = data.processing_time_s || 0.0;
 
@@ -861,7 +882,7 @@
                     if (procEl) procEl.innerText = `Xử lý trong: ${item.processing_time_s}s`;
 
                     if (resCol) {
-                        const badgeHtml = getSourceBadge(item.lyric_source);
+                        const badgeHtml = getSourceBadge(item.lyric_source, item.quality_tier);
                         resCol.innerHTML = `
                             <div style="display: flex; flex-direction: column; gap: 4px;">
                                 <div>${badgeHtml}</div>
@@ -936,7 +957,7 @@
             document.getElementById('modalSongTitle').innerText = item.first_line || item.video_name;
             document.getElementById('modalVideoName').innerText = item.video_name;
             document.getElementById('modalProcessingTime').innerText = `${item.processing_time_s}s`;
-            document.getElementById('modalSourceBadge').innerHTML = getSourceBadge(item.lyric_source);
+            document.getElementById('modalSourceBadge').innerHTML = getSourceBadge(item.lyric_source, item.quality_tier);
 
             const rawText = item.raw_lyrics ? item.raw_lyrics.trim() : '[Không có nội dung lời thô]';
             const refinedText = item.refined_lyrics ? item.refined_lyrics.trim() : '[Không có nội dung lời làm sạch]';

@@ -5,7 +5,7 @@ import time
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from extract_lyrics import is_valid_lyrics, clean_lyrics_with_ai
+from services.extract_lyrics import is_valid_lyrics, clean_lyrics_with_ai
 from services.render_pipeline import compose_full_canvas_pil, RenderPipeline
 from PIL import Image
 
