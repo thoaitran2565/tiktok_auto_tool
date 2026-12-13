@@ -23,12 +23,13 @@ _PROMO_PATTERNS = [
 ]
 
 
-def extract_raw_lyrics(video_path):
+def extract_raw_lyrics(media_path):
     """
     Bước 1: Dùng TranscriptionService (in-memory cached Whisper / faster-whisper)
-    trích xuất âm thanh thành văn bản từ video mà không cần nạp lại model từ ổ đĩa.
+    trích xuất âm thanh (ưu tiên file vocal đã tách hoặc file audio/video gốc) thành văn bản
+    mà không cần nạp lại model từ ổ đĩa.
     """
-    return TranscriptionService.transcribe(video_path)
+    return TranscriptionService.transcribe(media_path)
 
 
 def strip_promo_chatter(text: str) -> str:
@@ -150,12 +151,83 @@ def _split_words_balanced(text: str, max_chars: int = 44, target_words: int = 8)
     return lines
 
 
+def _alpha_chars(token: str) -> str:
+    return "".join(ch for ch in token if ch.isalpha())
+
+
+def _is_capital_starter(token: str) -> bool:
+    stripped = token.lstrip("\"'“‘([{«")
+    for ch in stripped:
+        if ch.isalpha():
+            return ch.isupper()
+    return False
+
+
+def _is_all_caps_word(token: str) -> bool:
+    alpha = _alpha_chars(token)
+    return len(alpha) >= 2 and alpha.isupper()
+
+
+def _split_by_capital_starters(clause: str) -> List[str]:
+    """
+    Phát hiện từ viết hoa đầu cụm/câu bên trong văn bản chưa có dấu ngắt câu để tách dòng thơ tự nhiên.
+    Bảo vệ cụm viết hoa toàn bộ (all-caps), danh từ riêng nhiều từ liên tiếp và tránh dòng cụt 1 từ.
+    """
+    clause = clause.strip()
+    if not clause:
+        return []
+
+    words = clause.split()
+    if len(words) < 4:
+        return [clause]
+
+    alpha_words = [w for w in words if len(_alpha_chars(w)) >= 2]
+    if alpha_words:
+        caps_ratio = sum(1 for w in alpha_words if _is_all_caps_word(w)) / len(alpha_words)
+        if caps_ratio >= 0.6:
+            return [clause]
+
+    segments: List[str] = []
+    curr: List[str] = [words[0]]
+
+    for i in range(1, len(words)):
+        w = words[i]
+        rem = len(words) - i
+        is_cap = _is_capital_starter(w) and not _is_all_caps_word(w)
+
+        should_split = False
+        if is_cap and len(curr) >= 2 and rem >= 2:
+            prev_cap = _is_capital_starter(words[i - 1])
+            next_cap = (i + 1 < len(words)) and _is_capital_starter(words[i + 1])
+
+            if not prev_cap and not next_cap:
+                should_split = True
+            elif not prev_cap and next_cap:
+                # Nếu là cặp Title-Case (vd: "Hà Nội") đứng cuối vế trước 1 câu mới bắt đầu viết hoa -> giữ dính vào vế trước
+                if i + 2 < len(words) and not _is_capital_starter(words[i + 2]) and len(curr) >= 3:
+                    should_split = True
+            elif prev_cap and not next_cap and len(curr) >= 3:
+                # Sau tên riêng Title-Case là từ viết hoa bắt đầu cụm mới (vd: "... Hà Nội Nhớ ánh mắt")
+                should_split = True
+
+        if should_split:
+            segments.append(" ".join(curr))
+            curr = [w]
+        else:
+            curr.append(w)
+
+    if curr:
+        segments.append(" ".join(curr))
+
+    return segments
+
+
 def format_lyrics_by_code(raw_lyrics: str, max_line_chars: int = 44) -> str:
     """
     Hàm xử lý & ngắt dòng lyrics hoàn toàn bằng code (không phụ thuộc API):
     1. Lọc bỏ rác quảng cáo / kêu gọi subscribe.
     2. Chuẩn hóa khoảng trắng, dấu câu.
-    3. Tách câu và ngắt dòng thơ cân đối <= max_line_chars ký tự.
+    3. Tách câu theo dấu kết thúc câu, từ viết hoa đầu dòng và ngắt dòng thơ cân đối <= max_line_chars ký tự.
     4. Viết hoa chữ cái đầu mỗi dòng và chia khổ sau mỗi 4 dòng nếu bài dài.
     """
     if not raw_lyrics or not raw_lyrics.strip():
@@ -183,12 +255,14 @@ def format_lyrics_by_code(raw_lyrics: str, max_line_chars: int = 44) -> str:
             sent_clean = re.sub(r'[.?!;]+$', '', sent).strip()
             if not sent_clean:
                 continue
-            wrapped = _split_long_clause(sent_clean, max_chars=max_line_chars, target_words=8)
-            for line in wrapped:
-                line = line.strip()
-                if line:
-                    line = line[0].upper() + line[1:]
-                    final_lines.append(line)
+            cap_phrases = _split_by_capital_starters(sent_clean)
+            for phrase in cap_phrases:
+                wrapped = _split_long_clause(phrase, max_chars=max_line_chars, target_words=8)
+                for line in wrapped:
+                    line = line.strip()
+                    if line:
+                        line = line[0].upper() + line[1:]
+                        final_lines.append(line)
 
     if not final_lines:
         return ""

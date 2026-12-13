@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Callable, Optional, Dict, Any, List, Tuple
 
 from moviepy import ImageClip, AudioFileClip, VideoFileClip, ColorClip, CompositeVideoClip
-from PIL import Image, ImageEnhance, ImageDraw, ImageFont
+from PIL import Image, ImageEnhance, ImageDraw, ImageFont, ImageFilter
 import numpy as np
 
 from services.extract_lyrics import extract_raw_lyrics, refine_lyrics_hybrid, get_first_line
@@ -16,6 +16,7 @@ from services.telemetry_manager import telemetry_manager
 from services.slideshow_service import SlideshowService
 from services.ffmpeg_encoder import FFmpegEncoderService
 from services.image_bookmark_service import ImageBookmarkService
+from services.vocal_separation_service import VocalSeparationService
 
 VIDEOS_DB_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'videos_db.json')
 
@@ -156,18 +157,22 @@ def compose_full_canvas_pil(
     if os.path.exists(image_path):
         with Image.open(image_path) as raw_img:
             pil_img = raw_img.convert("RGB")
-            enhancer = ImageEnhance.Brightness(pil_img)
-            dark_pil_img = enhancer.enhance(0.5)
-
-            img_w, img_h = dark_pil_img.size
+            img_w, img_h = pil_img.size
             ratio = min(target_width / img_w, target_height / img_h)
-            new_w = int(img_w * ratio)
-            new_h = int(img_h * ratio)
-            resized_img = dark_pil_img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+            new_w = max(1, int(round(img_w * ratio)))
+            new_h = max(1, int(round(img_h * ratio)))
+
+            # Resize at full 8-bit tonal precision BEFORE brightness dimming so dark gradients stay smooth & sharp
+            resized_img = pil_img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+            if new_w > img_w or new_h > img_h:
+                resized_img = resized_img.filter(ImageFilter.UnsharpMask(radius=1.0, percent=40, threshold=3))
+
+            enhancer = ImageEnhance.Brightness(resized_img)
+            dark_resized = enhancer.enhance(0.5)
 
             offset_x = (target_width - new_w) // 2
             offset_y = (target_height - new_h) // 2
-            canvas.paste(resized_img, (offset_x, offset_y))
+            canvas.paste(dark_resized, (offset_x, offset_y))
 
     # Add logo
     if logo_path and os.path.exists(logo_path):
@@ -255,7 +260,7 @@ class RenderPipeline:
 
     def _cleanup_stale_temp_files(self) -> None:
         """Sweeps leftover temp_* or TEMP_MPY_* files in root and top-level outputs/."""
-        patterns = ('temp_audio_', 'temp_canvas_', 'temp_slide_', 'temp_test_audio_', 'temp_moviepy_', 'TEMP_MPY_')
+        patterns = ('temp_audio_', 'temp_vocal_', 'temp_canvas_', 'temp_slide_', 'temp_overlay_', 'temp_test_audio_', 'temp_test_vocal_', 'temp_moviepy_', 'TEMP_MPY_')
         for scan_dir in ('.', self.output_folder):
             if not os.path.isdir(scan_dir):
                 continue
@@ -317,6 +322,62 @@ class RenderPipeline:
         output_path = os.path.join(target_folder, output_filename)
         return file_prefix, target_folder_name, target_folder, output_filename, output_path
 
+    def _compose_static_overlay_png(
+        self,
+        full_lyrics: str,
+        has_lyrics: bool,
+        out_path: str,
+        logo_path: str = 'logo-text.png',
+        target_width: int = 1080,
+        target_height: int = 1920
+    ) -> Optional[str]:
+        """
+        Composes a stationary transparent RGBA overlay PNG containing corner logo + centered lyrics
+        so slideshow background transitions animate underneath without scrolling text or branding.
+        """
+        has_logo = bool(logo_path and os.path.exists(logo_path))
+        has_text = bool(has_lyrics and full_lyrics)
+        if not has_logo and not has_text:
+            return None
+
+        overlay = Image.new("RGBA", (target_width, target_height), (0, 0, 0, 0))
+        composed_anything = False
+
+        if has_logo:
+            try:
+                with Image.open(logo_path) as logo_raw:
+                    logo_rgba = logo_raw.convert("RGBA")
+                    lw, lh = logo_rgba.size
+                    if lw > 0:
+                        target_lw = 250
+                        target_lh = int(lh * (target_lw / lw))
+                        resized_logo = logo_rgba.resize((target_lw, target_lh), Image.Resampling.LANCZOS)
+                        overlay.paste(resized_logo, (target_width - target_lw - 100, 260), mask=resized_logo)
+                        composed_anything = True
+            except Exception as ex:
+                print(f"⚠️ Lỗi chèn logo lên lớp phủ tĩnh: {ex}")
+
+        if has_text:
+            try:
+                lyric_pil = create_lyrics_image_pil(
+                    full_lyrics,
+                    img_width=target_width,
+                    target_height=target_height,
+                    font_size=30
+                )
+                _, lh = lyric_pil.size
+                pos_y = _compute_lyric_pos_y(target_height, lh)
+                overlay.paste(lyric_pil, (0, pos_y), mask=lyric_pil)
+                composed_anything = True
+            except Exception as ex:
+                print(f"⚠️ Lỗi chèn lyrics lên lớp phủ tĩnh: {ex}")
+
+        if not composed_anything:
+            return None
+
+        overlay.save(out_path, "PNG")
+        return out_path
+
     def _generate_visual_assets(
         self,
         item_id: Any,
@@ -328,10 +389,11 @@ class RenderPipeline:
         image_paths: Optional[List[str]],
         target_width: int = 1080,
         target_height: int = 1920
-    ) -> Tuple[str, str, List[str]]:
-        """Generates single canvas or slideshow PNG frames inside outputs/temp/."""
+    ) -> Tuple[str, str, List[str], Optional[str]]:
+        """Generates single canvas or background-only slideshow PNG frames + static overlay PNG inside outputs/temp/."""
         os.makedirs(self.temp_folder, exist_ok=True)
         temp_canvas_path = os.path.join(self.temp_folder, f"temp_canvas_{item_id}_{run_uid}.png")
+        temp_overlay_path = os.path.join(self.temp_folder, f"temp_overlay_{item_id}_{run_uid}.png")
         temp_slide_paths: List[str] = []
 
         if is_multi_image and image_paths and len(image_paths) >= 2:
@@ -339,29 +401,20 @@ class RenderPipeline:
             for s_idx, sp in enumerate(image_paths):
                 slide_path = os.path.join(self.temp_folder, f"temp_slide_{item_id}_{run_uid}_{s_idx}.png")
                 with Image.open(sp) as simg:
+                    # Background-only slide: lyrics & logo live in temp_overlay_path so only photos scroll
                     fitted = SlideshowService.fit_image_vertical(simg.convert('RGB'), target_width, target_height)
-                    if os.path.exists('logo-text.png'):
-                        try:
-                            with Image.open('logo-text.png') as logo_raw:
-                                logo_rgba = logo_raw.convert("RGBA")
-                                lw, lh = logo_rgba.size
-                                target_lw = 250
-                                target_lh = int(lh * (target_lw / lw))
-                                resized_logo = logo_rgba.resize((target_lw, target_lh), Image.Resampling.LANCZOS)
-                                fitted.paste(resized_logo, (target_width - target_lw - 100, 260), mask=resized_logo)
-                        except Exception:
-                            pass
-                    if has_lyrics and full_lyrics:
-                        try:
-                            lyric_pil = create_lyrics_image_pil(full_lyrics, img_width=target_width, target_height=target_height, font_size=30)
-                            lw, lh = lyric_pil.size
-                            pos_y = _compute_lyric_pos_y(target_height, lh)
-                            fitted.paste(lyric_pil, (0, pos_y), mask=lyric_pil)
-                        except Exception:
-                            pass
                     fitted.save(slide_path, "PNG")
                     temp_slide_paths.append(slide_path)
-            return canvas_mode, temp_canvas_path, temp_slide_paths
+
+            saved_overlay = self._compose_static_overlay_png(
+                full_lyrics=full_lyrics,
+                has_lyrics=has_lyrics,
+                out_path=temp_overlay_path,
+                logo_path='logo-text.png',
+                target_width=target_width,
+                target_height=target_height
+            )
+            return canvas_mode, temp_canvas_path, temp_slide_paths, saved_overlay
 
         canvas_img = compose_full_canvas_pil(
             image_path=image_path,
@@ -371,7 +424,7 @@ class RenderPipeline:
             target_height=target_height
         )
         canvas_img.save(temp_canvas_path, "PNG")
-        return "static", temp_canvas_path, temp_slide_paths
+        return "static", temp_canvas_path, temp_slide_paths, None
 
     def get_prefetch_artifact(self, item_id: Any) -> Optional[Dict[str, Any]]:
         with self._prefetch_lock:
@@ -406,7 +459,9 @@ class RenderPipeline:
     def _cleanup_prefetch_files(self, artifact: Dict[str, Any]):
         self._cleanup_temp_paths(
             artifact.get('temp_audio_path'),
+            artifact.get('temp_vocal_path'),
             artifact.get('temp_canvas_path'),
+            artifact.get('temp_overlay_path'),
             *(artifact.get('temp_slide_paths', []) or [])
         )
 
@@ -437,8 +492,10 @@ class RenderPipeline:
         print(f"\n⚡ [Pre-fetch] Khởi chạy nạp trước B1-4 cho Video #{item_id}: {video_name}")
         os.makedirs(self.temp_folder, exist_ok=True)
         temp_audio_path = os.path.join(self.temp_folder, f"temp_audio_{item_id}_{run_uid}.mp3")
+        temp_vocal_path = os.path.join(self.temp_folder, f"temp_vocal_{item_id}_{run_uid}.wav")
         temp_canvas_path = os.path.join(self.temp_folder, f"temp_canvas_{item_id}_{run_uid}.png")
         temp_slide_paths: List[str] = []
+        temp_overlay_path: Optional[str] = None
         stage_durations: Dict[str, float] = {}
 
         try:
@@ -459,9 +516,16 @@ class RenderPipeline:
                 raise FileNotFoundError(f"Không tạo được file âm thanh tạm: {temp_audio_path}")
             stage_durations["audio_extraction"] = time.time() - s1_start
 
-            # Stage 2: Whisper Transcription
+            # Stage 2: Vocal Separation -> outputs/temp/
+            s_voc_start = time.time()
+            sep_res = VocalSeparationService.separate_vocals(temp_audio_path, temp_vocal_path)
+            transcription_audio_path = sep_res.get("vocal_audio_path") or temp_audio_path
+            vocal_backend = sep_res.get("backend", "original_fallback")
+            stage_durations["vocal_separation"] = time.time() - s_voc_start
+
+            # Stage 3: Whisper Transcription (using isolated vocal audio)
             s2_start = time.time()
-            raw_lyrics = extract_raw_lyrics(video_path) or ""
+            raw_lyrics = extract_raw_lyrics(transcription_audio_path) or ""
             stage_durations["speech_transcription"] = time.time() - s2_start
 
             # Stage 3: Hybrid Lyric Refinement + Quality Gate
@@ -483,7 +547,7 @@ class RenderPipeline:
 
             # Stage 4: Visual Generation
             s4_start = time.time()
-            canvas_mode, temp_canvas_path, temp_slide_paths = self._generate_visual_assets(
+            canvas_mode, temp_canvas_path, temp_slide_paths, temp_overlay_path = self._generate_visual_assets(
                 item_id=item_id,
                 run_uid=run_uid,
                 image_path=image_path,
@@ -498,6 +562,8 @@ class RenderPipeline:
                 "status": "ready",
                 "item_id": item_id,
                 "temp_audio_path": temp_audio_path,
+                "temp_vocal_path": temp_vocal_path,
+                "vocal_backend": vocal_backend,
                 "audio_duration": audio_duration,
                 "raw_lyrics": raw_lyrics,
                 "full_lyrics": full_lyrics,
@@ -513,6 +579,7 @@ class RenderPipeline:
                 "canvas_mode": canvas_mode,
                 "temp_canvas_path": temp_canvas_path,
                 "temp_slide_paths": temp_slide_paths,
+                "temp_overlay_path": temp_overlay_path,
                 "stage_durations": stage_durations,
                 "api_latency_ms": api_latency_ms,
                 "ready_at": time.time()
@@ -531,7 +598,7 @@ class RenderPipeline:
         except Exception as ex:
             err_msg = str(ex)
             print(f"⚠️ [Pre-fetch] Lỗi khi nạp trước Video #{item_id}: {err_msg}")
-            self._cleanup_temp_paths(temp_audio_path, temp_canvas_path, *temp_slide_paths)
+            self._cleanup_temp_paths(temp_audio_path, temp_vocal_path, temp_canvas_path, temp_overlay_path, *temp_slide_paths)
             with self._prefetch_lock:
                 self._prefetch_cache[item_id] = {
                     "status": "failed",
@@ -587,8 +654,10 @@ class RenderPipeline:
 
         os.makedirs(self.temp_folder, exist_ok=True)
         temp_audio_path = os.path.join(self.temp_folder, f"temp_audio_{item_id}_{run_uid}.mp3")
+        temp_vocal_path = os.path.join(self.temp_folder, f"temp_vocal_{item_id}_{run_uid}.wav")
         temp_canvas_path = os.path.join(self.temp_folder, f"temp_canvas_{item_id}_{run_uid}.png")
         temp_slide_paths: List[str] = []
+        temp_overlay_path: Optional[str] = None
         temp_moviepy_audio = os.path.join(self.temp_folder, f"temp_moviepy_{item_id}_{run_uid}.m4a")
 
         # Safe fallback initialization preventing any UnboundLocalError across paths
@@ -636,6 +705,7 @@ class RenderPipeline:
                 print(f"⚡ Tái sử dụng dữ liệu nạp trước (Pipelined) cho Video #{item_id}! Bỏ qua B1-4.")
                 audio_duration = prefetched['audio_duration']
                 temp_audio_path = prefetched['temp_audio_path']
+                temp_vocal_path = prefetched.get('temp_vocal_path') or temp_vocal_path
                 raw_lyrics = prefetched['raw_lyrics']
                 full_lyrics = prefetched['full_lyrics']
                 lyric_source = prefetched.get('lyric_source', 'Code')
@@ -649,11 +719,14 @@ class RenderPipeline:
                 canvas_mode = prefetched['canvas_mode']
                 temp_canvas_path = prefetched['temp_canvas_path']
                 temp_slide_paths = prefetched.get('temp_slide_paths', [])
+                temp_overlay_path = prefetched.get('temp_overlay_path')
                 stage_durations.update(prefetched.get('stage_durations', {}))
                 api_latency_ms = prefetched.get('api_latency_ms', 0.0)
 
                 notify("audio_extraction", "active")
                 notify("audio_extraction", "completed")
+                notify("vocal_separation", "active")
+                notify("vocal_separation", "completed")
                 notify("speech_transcription", "active")
                 notify("speech_transcription", "completed")
                 notify("lyric_refinement", "active")
@@ -666,7 +739,7 @@ class RenderPipeline:
                 # -----------------------------------------------------------------
                 s1_start = time.time()
                 notify("audio_extraction", "active")
-                print(f"\n[1/6] 🎵 Trích xuất âm thanh: {video_name}")
+                print(f"\n[1/7] 🎵 Trích xuất âm thanh: {video_name}")
 
                 if not os.path.exists(video_path):
                     raise FileNotFoundError(f"Video nguồn không còn tồn tại: {video_path}")
@@ -688,19 +761,32 @@ class RenderPipeline:
                 notify("audio_extraction", "completed")
 
                 # -----------------------------------------------------------------
-                # STAGE 2: Speech Transcription (Whisper)
+                # STAGE 2: Vocal Separation -> outputs/temp/
+                # -----------------------------------------------------------------
+                s_voc_start = time.time()
+                notify("vocal_separation", "active")
+                print("[2/7] 🎤 Tách giọng hát (Vocal) khỏi nhạc nền...")
+
+                sep_res = VocalSeparationService.separate_vocals(temp_audio_path, temp_vocal_path)
+                transcription_audio_path = sep_res.get("vocal_audio_path") or temp_audio_path
+
+                stage_durations["vocal_separation"] = time.time() - s_voc_start
+                notify("vocal_separation", "completed")
+
+                # -----------------------------------------------------------------
+                # STAGE 3: Speech Transcription (Whisper on isolated vocal track)
                 # -----------------------------------------------------------------
                 s2_start = time.time()
                 notify("speech_transcription", "active")
-                print("[2/6] 🎙️ Nhận diện giọng nói bằng Whisper...")
+                print("[3/7] 🎙️ Nhận diện giọng nói bằng Whisper...")
 
-                raw_lyrics = extract_raw_lyrics(video_path) or ""
+                raw_lyrics = extract_raw_lyrics(transcription_audio_path) or ""
 
                 stage_durations["speech_transcription"] = time.time() - s2_start
                 notify("speech_transcription", "completed")
 
                 # -----------------------------------------------------------------
-                # STAGE 3: Hybrid Lyric Refinement + Quality Gate
+                # STAGE 4: Hybrid Lyric Refinement + Quality Gate
                 # -----------------------------------------------------------------
                 s3_start = time.time()
                 notify("lyric_refinement", "active")
@@ -717,19 +803,19 @@ class RenderPipeline:
                 file_prefix, target_folder_name, target_folder, output_filename, output_path = (
                     self._resolve_output_destination(has_lyrics, quality_tier, full_lyrics)
                 )
-                print(f"[3/6] ✨ Lyrics ({lyric_source} -> {quality_tier}): \"{file_prefix}\"")
+                print(f"[4/7] ✨ Lyrics ({lyric_source} -> {quality_tier}): \"{file_prefix}\"")
 
                 stage_durations["lyric_refinement"] = time.time() - s3_start
                 notify("lyric_refinement", "completed")
 
                 # -----------------------------------------------------------------
-                # STAGE 4: Visual Generation -> outputs/temp/
+                # STAGE 5: Visual Generation -> outputs/temp/
                 # -----------------------------------------------------------------
                 s4_start = time.time()
                 notify("visual_generation", "active")
-                print(f"[4/6] 🎨 Ghép hình ảnh & canvas {'lyrics' if has_lyrics else '(không có lyrics)'}...")
+                print(f"[5/7] 🎨 Ghép hình ảnh & canvas {'lyrics' if has_lyrics else '(không có lyrics)'}...")
 
-                canvas_mode, temp_canvas_path, temp_slide_paths = self._generate_visual_assets(
+                canvas_mode, temp_canvas_path, temp_slide_paths, temp_overlay_path = self._generate_visual_assets(
                     item_id=item_id,
                     run_uid=run_uid,
                     image_path=image_path,
@@ -753,7 +839,7 @@ class RenderPipeline:
             # -----------------------------------------------------------------
             s5_start = time.time()
             notify("media_encoding", "active")
-            print("[5/6] 🎬 Mã hóa video siêu tốc bằng FFmpeg...")
+            print("[6/7] 🎬 Mã hóa video siêu tốc bằng FFmpeg...")
             encoder_info = FFmpegEncoderService.probe_best_encoder()
             active_encoder = encoder_info.get('encoder', 'libx264')
 
@@ -763,7 +849,8 @@ class RenderPipeline:
                         slide_canvas_paths=temp_slide_paths,
                         audio_path=temp_audio_path,
                         output_path=output_path,
-                        total_duration=audio_duration
+                        total_duration=audio_duration,
+                        overlay_path=temp_overlay_path
                     )
                 else:
                     FFmpegEncoderService.render_static_video(
@@ -871,7 +958,13 @@ class RenderPipeline:
                     fps=24,
                     codec='libx264',
                     audio_codec='aac',
-                    preset='ultrafast',
+                    preset='veryfast',
+                    bitrate='6000k',
+                    ffmpeg_params=[
+                        '-crf', '18', '-pix_fmt', 'yuv420p',
+                        '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709',
+                        '-movflags', '+faststart'
+                    ],
                     threads=4,
                     temp_audiofile=temp_moviepy_audio,
                     remove_temp=True,
@@ -904,7 +997,7 @@ class RenderPipeline:
             except Exception as bm_err:
                 print(f"⚠️ Bookmark persistence warning: {bm_err}")
 
-            self._cleanup_temp_paths(temp_audio_path, temp_canvas_path, temp_moviepy_audio, *temp_slide_paths)
+            self._cleanup_temp_paths(temp_audio_path, temp_vocal_path, temp_canvas_path, temp_overlay_path, temp_moviepy_audio, *temp_slide_paths)
 
             if os.path.exists(video_path):
                 try:
@@ -947,7 +1040,7 @@ class RenderPipeline:
 
             progress_manager.complete_item(item_id, output_filename)
             notify("finalization", "completed")
-            print(f"[6/6] ✅ Hoàn tất: {output_filename} -> {target_folder_name}/ ({int(round(total_pipeline_duration))}s)")
+            print(f"[7/7] ✅ Hoàn tất: {output_filename} -> {target_folder_name}/ ({int(round(total_pipeline_duration))}s)")
 
             return {
                 "success": True,
@@ -967,7 +1060,7 @@ class RenderPipeline:
             notify(current_stage, "failed", err_msg)
             progress_manager.fail_item(item_id, current_stage, err_msg)
 
-            self._cleanup_temp_paths(temp_audio_path, temp_canvas_path, temp_moviepy_audio, *temp_slide_paths)
+            self._cleanup_temp_paths(temp_audio_path, temp_vocal_path, temp_canvas_path, temp_overlay_path, temp_moviepy_audio, *temp_slide_paths)
 
             try:
                 total_failed_duration = time.time() - start_pipeline_time

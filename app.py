@@ -1,12 +1,14 @@
 import os
 import time
 import threading
+import unicodedata
 import webbrowser
 from typing import Optional
 from urllib.parse import quote
 from flask import Flask, render_template, request, jsonify, send_from_directory
 
 from services.extract_lyrics import extract_raw_lyrics, refine_lyrics_hybrid, clean_lyrics_with_ai, get_first_line
+from services.vocal_separation_service import VocalSeparationService
 
 from services.config_service import ConfigService
 from services.scanner_service import ScannerService
@@ -73,6 +75,11 @@ def manage():
 
 @app.route('/test')
 def test():
+    return render_template('test_hub.html')
+
+
+@app.route('/test/lyrics')
+def test_lyrics_page():
     return render_template('test.html')
 
 
@@ -128,7 +135,9 @@ def test_lyrics():
 
     t0 = time.time()
     os.makedirs(app.config['OUTPUT_TEMP_FOLDER'], exist_ok=True)
-    temp_audio_path = os.path.join(app.config['OUTPUT_TEMP_FOLDER'], f"temp_test_audio_{item_id}_{int(time.time()*1000)%100000}.mp3")
+    uid = int(time.time() * 1000) % 100000
+    temp_audio_path = os.path.join(app.config['OUTPUT_TEMP_FOLDER'], f"temp_test_audio_{item_id}_{uid}.mp3")
+    temp_vocal_path = os.path.join(app.config['OUTPUT_TEMP_FOLDER'], f"temp_test_vocal_{item_id}_{uid}.wav")
     audio_duration = 0.0
 
     try:
@@ -143,10 +152,14 @@ def test_lyrics():
         video_clip.audio.write_audiofile(temp_audio_path, codec='mp3', logger=None)
         video_clip.close()
 
-        # Step 2: Speech Transcription (Whisper warm singleton)
-        raw_lyrics = extract_raw_lyrics(video_path) or ""
+        # Step 2: Vocal Separation (isolate singing voice before Whisper)
+        sep_res = VocalSeparationService.separate_vocals(temp_audio_path, temp_vocal_path)
+        transcription_audio_path = sep_res.get("vocal_audio_path") or temp_audio_path
 
-        # Step 3: Hybrid Lyrics Refinement & Quality Gate (8s API timeout -> Code fallback)
+        # Step 3: Speech Transcription (Whisper warm singleton on isolated vocals)
+        raw_lyrics = extract_raw_lyrics(transcription_audio_path) or ""
+
+        # Step 4: Hybrid Lyrics Refinement & Quality Gate (8s API timeout -> Code fallback)
         refined = refine_lyrics_hybrid(raw_lyrics)
         full_lyrics = refined["full_lyrics"]
         lyric_source = refined["lyric_source"]
@@ -173,7 +186,10 @@ def test_lyrics():
             'first_line': lyric_title,
             'has_lyrics': has_lyrics,
             'duration_s': audio_duration,
-            'processing_time_s': elapsed
+            'processing_time_s': elapsed,
+            'vocal_backend': sep_res.get('backend', 'original_fallback'),
+            'vocal_separation_s': round(float(sep_res.get('elapsed_s', 0.0)), 2),
+            'vocal_fallback': bool(sep_res.get('fallback_used', False))
         })
 
     except Exception as e:
@@ -186,18 +202,27 @@ def test_lyrics():
         }), 500
 
     finally:
-        # Defensive cleanup of scratch audio file per Constitution Principle III
-        if os.path.exists(temp_audio_path):
-            try:
-                os.remove(temp_audio_path)
-            except Exception:
-                pass
+        # Defensive cleanup of scratch audio & vocal files per Constitution Principle III
+        for scratch_p in (temp_audio_path, temp_vocal_path):
+            if os.path.exists(scratch_p):
+                try:
+                    os.remove(scratch_p)
+                except Exception:
+                    pass
 
 
 @app.route('/api/get-config', methods=['GET'])
 def get_config():
     config = ConfigService.load_config()
     return jsonify({'success': True, 'config': config})
+
+
+@app.route('/api/set-multi-image-default', methods=['POST'])
+def set_multi_image_default():
+    data = request.json or {}
+    enabled = bool(data.get('enabled', data.get('multi_image_default', False)))
+    saved = ConfigService.set_multi_image_default(enabled)
+    return jsonify({'success': True, 'multi_image_default': saved})
 
 
 @app.route('/api/load-folders', methods=['POST'])
@@ -279,6 +304,16 @@ def toggle_multi_image():
     item_id = data.get('id')
     enabled = bool(data.get('enabled', data.get('is_multi_image', False)))
     success, error_msg, payload = QueueService.toggle_multi_image(item_id, enabled)
+    if not success:
+        return jsonify({'success': False, 'error': error_msg, **(payload or {})}), 400
+    return jsonify({'success': True, **payload})
+
+
+@app.route('/api/toggle-multi-image-all', methods=['POST'])
+def toggle_multi_image_all():
+    data = request.json or {}
+    enabled = bool(data.get('enabled', data.get('is_multi_image', False)))
+    success, error_msg, payload = QueueService.toggle_all_multi_image(enabled)
     if not success:
         return jsonify({'success': False, 'error': error_msg, **(payload or {})}), 400
     return jsonify({'success': True, **payload})
@@ -577,11 +612,28 @@ def _encode_url_path(*parts: str) -> str:
     return '/' + '/'.join(segments)
 
 
+def _is_valid_nonempty_file(path: str) -> bool:
+    try:
+        return os.path.isfile(path) and os.path.getsize(path) > 0
+    except OSError:
+        return False
+
+
+def _match_filename_normalized(target_name: str, filenames) -> Optional[str]:
+    if target_name in filenames:
+        return target_name
+    target_nfc = unicodedata.normalize('NFC', target_name)
+    for fn in filenames:
+        if unicodedata.normalize('NFC', fn) == target_nfc:
+            return fn
+    return None
+
+
 def _resolve_output_relpath(requested_path: str) -> Optional[str]:
     """
     Safely resolves a requested file inside OUTPUT_FOLDER.
-    Checks exact match first; if missing (relocated/legacy DB entry), searches
-    non-temp subdirectories inside OUTPUT_FOLDER by basename.
+    Checks exact match first (with Unicode NFC normalization and non-zero size check);
+    if missing (relocated/legacy DB entry), searches non-temp subdirectories inside OUTPUT_FOLDER.
     Rejects traversal attempts and excludes `outputs/temp/`.
     """
     if not requested_path:
@@ -595,7 +647,7 @@ def _resolve_output_relpath(requested_path: str) -> Optional[str]:
     candidate = os.path.abspath(os.path.join(out_root, *parts))
     if os.path.commonpath([out_root, candidate]) != out_root:
         return None
-    if os.path.isfile(candidate):
+    if _is_valid_nonempty_file(candidate):
         rel = os.path.relpath(candidate, out_root).replace('\\', '/')
         if rel == 'temp' or rel.startswith('temp/'):
             return None
@@ -605,18 +657,39 @@ def _resolve_output_relpath(requested_path: str) -> Optional[str]:
     if not target_name:
         return None
 
+    # Check parent directory with NFC/NFD Unicode matching if exact path missed due to normalization
+    parent_dir = os.path.dirname(candidate)
+    if os.path.commonpath([out_root, parent_dir]) == out_root and os.path.isdir(parent_dir):
+        try:
+            matched = _match_filename_normalized(target_name, os.listdir(parent_dir))
+            if matched:
+                full_matched = os.path.join(parent_dir, matched)
+                if _is_valid_nonempty_file(full_matched):
+                    rel = os.path.relpath(full_matched, out_root).replace('\\', '/')
+                    if not (rel == 'temp' or rel.startswith('temp/')):
+                        return rel
+        except OSError:
+            pass
+
     for sub in ('standard', 'substandard', 'no-lyrics', 'ouput-old'):
-        sub_candidate = os.path.join(out_root, sub, target_name)
-        if os.path.isfile(sub_candidate):
-            return f"{sub}/{target_name}"
+        sub_dir = os.path.join(out_root, sub)
+        if os.path.isdir(sub_dir):
+            try:
+                matched = _match_filename_normalized(target_name, os.listdir(sub_dir))
+                if matched and _is_valid_nonempty_file(os.path.join(sub_dir, matched)):
+                    return f"{sub}/{matched}"
+            except OSError:
+                pass
 
     for dirpath, dirnames, filenames in os.walk(out_root):
         dirnames[:] = [d for d in dirnames if d.lower() != 'temp']
-        if target_name in filenames:
-            full_match = os.path.join(dirpath, target_name)
-            rel = os.path.relpath(full_match, out_root).replace('\\', '/')
-            if not (rel == 'temp' or rel.startswith('temp/')):
-                return rel
+        matched = _match_filename_normalized(target_name, filenames)
+        if matched:
+            full_match = os.path.join(dirpath, matched)
+            if _is_valid_nonempty_file(full_match):
+                rel = os.path.relpath(full_match, out_root).replace('\\', '/')
+                if not (rel == 'temp' or rel.startswith('temp/')):
+                    return rel
 
     return None
 
@@ -634,9 +707,27 @@ def _resolve_legacy_no_lyrics_relpath(filename: str) -> Optional[str]:
     candidate = os.path.abspath(os.path.join(legacy_root, *parts))
     if os.path.commonpath([legacy_root, candidate]) != legacy_root:
         return None
-    if os.path.isfile(candidate):
+    if _is_valid_nonempty_file(candidate):
         return os.path.relpath(candidate, legacy_root).replace('\\', '/')
+    target_name = os.path.basename(norm)
+    try:
+        matched = _match_filename_normalized(target_name, os.listdir(legacy_root))
+        if matched and _is_valid_nonempty_file(os.path.join(legacy_root, matched)):
+            return matched
+    except OSError:
+        pass
     return None
+
+
+def _send_media_file(directory: str, relpath: str, as_attachment: bool = False):
+    mimetype = 'video/mp4' if relpath.lower().endswith('.mp4') else None
+    return send_from_directory(
+        os.path.abspath(directory),
+        relpath,
+        as_attachment=as_attachment,
+        conditional=True,
+        mimetype=mimetype
+    )
 
 
 @app.route('/api/get-videos-db', methods=['GET'])
@@ -661,15 +752,24 @@ def get_videos_db():
             item['resolved_folder'] = resolved_folder
             item['play_url'] = _encode_url_path('outputs', resolved_rel)
             item['download_url'] = _encode_url_path('download', resolved_rel)
+            item['file_exists'] = True
         else:
-            item['resolved_folder'] = folder
-            item['play_url'] = _encode_url_path(folder, filename)
-            if folder.startswith('outputs/'):
-                item['download_url'] = _encode_url_path('download', folder.split('/', 1)[1], filename)
-            elif folder == 'outputs-no-lyrics':
-                item['download_url'] = _encode_url_path('download', 'no-lyrics', filename)
+            legacy_rel = _resolve_legacy_no_lyrics_relpath(filename)
+            if legacy_rel:
+                item['resolved_folder'] = 'outputs-no-lyrics'
+                item['play_url'] = _encode_url_path('outputs-no-lyrics', legacy_rel)
+                item['download_url'] = _encode_url_path('download', 'no-lyrics', legacy_rel)
+                item['file_exists'] = True
             else:
-                item['download_url'] = _encode_url_path('download', filename)
+                item['resolved_folder'] = folder
+                item['play_url'] = _encode_url_path(folder, filename)
+                if folder.startswith('outputs/'):
+                    item['download_url'] = _encode_url_path('download', folder.split('/', 1)[1], filename)
+                elif folder == 'outputs-no-lyrics':
+                    item['download_url'] = _encode_url_path('download', 'no-lyrics', filename)
+                else:
+                    item['download_url'] = _encode_url_path('download', filename)
+                item['file_exists'] = False
         enriched.append(item)
     return jsonify({'success': True, 'videos': enriched})
 
@@ -734,7 +834,7 @@ def get_video():
 def get_output_video(filename):
     resolved = _resolve_output_relpath(filename)
     if resolved:
-        return send_from_directory(os.path.abspath(app.config['OUTPUT_FOLDER']), resolved)
+        return _send_media_file(app.config['OUTPUT_FOLDER'], resolved)
     return "", 404
 
 
@@ -742,10 +842,10 @@ def get_output_video(filename):
 def get_output_no_lyrics_video(filename):
     legacy_rel = _resolve_legacy_no_lyrics_relpath(filename)
     if legacy_rel:
-        return send_from_directory(os.path.abspath(app.config['OUTPUT_NO_LYRICS_FOLDER']), legacy_rel)
+        return _send_media_file(app.config['OUTPUT_NO_LYRICS_FOLDER'], legacy_rel)
     resolved = _resolve_output_relpath(f"no-lyrics/{filename}")
     if resolved:
-        return send_from_directory(os.path.abspath(app.config['OUTPUT_FOLDER']), resolved)
+        return _send_media_file(app.config['OUTPUT_FOLDER'], resolved)
     return "", 404
 
 
@@ -753,12 +853,12 @@ def get_output_no_lyrics_video(filename):
 def download_file(filename):
     resolved = _resolve_output_relpath(filename)
     if resolved:
-        return send_from_directory(os.path.abspath(app.config['OUTPUT_FOLDER']), resolved, as_attachment=True)
+        return _send_media_file(app.config['OUTPUT_FOLDER'], resolved, as_attachment=True)
     if filename.startswith('no-lyrics/'):
         bare = filename.split('/', 1)[1]
         legacy_rel = _resolve_legacy_no_lyrics_relpath(bare)
         if legacy_rel:
-            return send_from_directory(os.path.abspath(app.config['OUTPUT_NO_LYRICS_FOLDER']), legacy_rel, as_attachment=True)
+            return _send_media_file(app.config['OUTPUT_NO_LYRICS_FOLDER'], legacy_rel, as_attachment=True)
     return "", 404
 
 
@@ -766,10 +866,10 @@ def download_file(filename):
 def download_no_lyrics_file(filename):
     legacy_rel = _resolve_legacy_no_lyrics_relpath(filename)
     if legacy_rel:
-        return send_from_directory(os.path.abspath(app.config['OUTPUT_NO_LYRICS_FOLDER']), legacy_rel, as_attachment=True)
+        return _send_media_file(app.config['OUTPUT_NO_LYRICS_FOLDER'], legacy_rel, as_attachment=True)
     resolved = _resolve_output_relpath(f"no-lyrics/{filename}")
     if resolved:
-        return send_from_directory(os.path.abspath(app.config['OUTPUT_FOLDER']), resolved, as_attachment=True)
+        return _send_media_file(app.config['OUTPUT_FOLDER'], resolved, as_attachment=True)
     return "", 404
 
 

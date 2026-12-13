@@ -155,7 +155,7 @@
             </div>
             <div style="display: flex; gap: 10px;">
                 <a href="/test" class="btn" style="background: rgba(99, 102, 241, 0.15); color: #a5b4fc; border: 1px solid rgba(99, 102, 241, 0.4);">
-                    <i class="fa-solid fa-flask"></i> Test Lyrics
+                    <i class="fa-solid fa-flask"></i> Test
                 </a>
                 <a href="/" class="btn">
                     <i class="fa-solid fa-arrow-left"></i> Quay Lại Trang Render
@@ -197,7 +197,8 @@
         <div class="modal-content">
             <span class="close-modal" onclick="closeModal()">&times;</span>
             <h4 id="modalTitle" style="margin-bottom: 10px; font-size: 13px; word-break: break-all; color: #fff;"></h4>
-            <video id="modalVideoPlayer" controls style="width: 100%; height: 480px; border-radius: 8px; background: #000; margin-bottom: 12px; aspect-ratio: 9/16;"></video>
+            <video id="modalVideoPlayer" controls playsinline preload="metadata" style="width: 100%; height: 480px; border-radius: 8px; background: #000; margin-bottom: 10px; aspect-ratio: 9/16;"></video>
+            <div id="modalVideoError" style="display: none; margin-bottom: 10px; padding: 9px 12px; border-radius: 8px; background: rgba(239, 68, 68, 0.16); border: 1px solid rgba(239, 68, 68, 0.45); color: #fca5a5; font-size: 12px; text-align: left;"></div>
             
             <!-- Nút Duyệt hiển thị động khi video đang Chờ duyệt -->
             <div id="modalActionContainer"></div>
@@ -276,6 +277,9 @@
                     badgeHtml = `<span class="badge-no-lyrics"><i class="fa-solid fa-volume-xmark"></i> Không lời</span>`;
                 } else if (vid.quality_tier === 'substandard' || folder === 'outputs/substandard') {
                     badgeHtml = `<span class="badge-substandard"><i class="fa-solid fa-triangle-exclamation"></i> Lyrics chưa chuẩn</span>`;
+                }
+                if (vid.file_exists === false) {
+                    badgeHtml += ` <span class="badge-substandard" style="background: rgba(239, 68, 68, 0.18); color: #fca5a5; border-color: rgba(239, 68, 68, 0.4); margin-left: 4px;"><i class="fa-solid fa-file-circle-xmark"></i> Mất file trên đĩa</span>`;
                 }
 
                 let downloadUrl = vid.download_url || encodeUrlPath('download', vid.filename);
@@ -384,10 +388,36 @@
 
         function playVideo(id, filename, status, folder, explicitPlayUrl) {
             currentModalVideoId = id;
+            const vidObj = allVideos.find(v => String(v.id) === String(id));
             document.getElementById('modalTitle').innerText = filename;
             const player = document.getElementById('modalVideoPlayer');
+            const errBox = document.getElementById('modalVideoError');
             const targetFolder = folder || 'outputs';
-            player.src = explicitPlayUrl || encodeUrlPath(targetFolder, filename);
+            const srcUrl = explicitPlayUrl || encodeUrlPath(targetFolder, filename);
+
+            if (errBox) {
+                errBox.style.display = 'none';
+                errBox.innerHTML = '';
+            }
+
+            player.pause();
+            player.removeAttribute('src');
+            player.load();
+
+            player.onerror = () => {
+                if (errBox) {
+                    errBox.style.display = 'block';
+                    errBox.innerHTML = '<i class="fa-solid fa-circle-exclamation"></i> <strong>Không thể phát video!</strong> File không tồn tại tại vị trí lưu, bị rỗng hoặc định dạng không hợp lệ.';
+                }
+            };
+
+            if (vidObj && vidObj.file_exists === false && errBox) {
+                errBox.style.display = 'block';
+                errBox.innerHTML = '<i class="fa-solid fa-triangle-exclamation"></i> Cảnh báo: Không tìm thấy file video này trên ổ đĩa.';
+            }
+
+            player.src = srcUrl;
+            player.load();
             document.getElementById('videoModal').style.display = 'flex';
             
             const actionContainer = document.getElementById('modalActionContainer');
@@ -401,13 +431,23 @@
                 actionContainer.innerHTML = '';
             }
 
-            player.play();
+            const playPromise = player.play();
+            if (playPromise && typeof playPromise.catch === 'function') {
+                playPromise.catch(() => {});
+            }
         }
 
         function closeModal() {
             const player = document.getElementById('modalVideoPlayer');
+            const errBox = document.getElementById('modalVideoError');
+            player.onerror = null;
             player.pause();
-            player.src = '';
+            player.removeAttribute('src');
+            player.load();
+            if (errBox) {
+                errBox.style.display = 'none';
+                errBox.innerHTML = '';
+            }
             currentModalVideoId = null;
             document.getElementById('videoModal').style.display = 'none';
         }

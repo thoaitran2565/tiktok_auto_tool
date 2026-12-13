@@ -2,6 +2,7 @@ import os
 import random
 import threading
 from typing import Dict, List, Any, Optional, Set, Tuple
+from urllib.parse import quote
 
 from services.config_service import ConfigService
 from services.scanner_service import ScannerService
@@ -117,27 +118,55 @@ class QueueService:
             return False, 'Thư mục video không chứa file video nào!', {}
 
         random.shuffle(unused_pool)
+        multi_default = ConfigService.get_multi_image_default()
 
         queue = []
         assigned_active: Set[str] = set()
         exhausted_count = 0
+        pool_idx = 0
 
         for idx, (v_name, v_path, v_size) in enumerate(videos):
             size_mb = round(v_size / (1024 * 1024), 2)
             fast_dur_s = ScannerService.estimate_fast_duration(v_size)
 
-            if idx < len(unused_pool):
-                chosen_img = unused_pool[idx]
-                img_path = os.path.join(img_folder, chosen_img)
-                item_status = 'Chờ render'
-                image_exhausted = False
-                assigned_active.add(chosen_img)
+            if multi_default:
+                default_cnt = 10
+                if pool_idx + default_cnt <= len(unused_pool):
+                    chosen_batch = unused_pool[pool_idx:pool_idx + default_cnt]
+                    pool_idx += default_cnt
+                    chosen_img = chosen_batch[0]
+                    img_path = os.path.join(img_folder, chosen_img)
+                    item_status = 'Chờ render'
+                    image_exhausted = False
+                    is_multi = True
+                    img_list = chosen_batch
+                    assigned_active.update(chosen_batch)
+                else:
+                    chosen_img = ''
+                    img_path = ''
+                    item_status = 'Chờ ảnh mới'
+                    image_exhausted = True
+                    is_multi = True
+                    img_list = []
+                    exhausted_count += 1
             else:
-                chosen_img = ''
-                img_path = ''
-                item_status = 'Chờ ảnh mới'
-                image_exhausted = True
-                exhausted_count += 1
+                if pool_idx < len(unused_pool):
+                    chosen_img = unused_pool[pool_idx]
+                    pool_idx += 1
+                    img_path = os.path.join(img_folder, chosen_img)
+                    item_status = 'Chờ render'
+                    image_exhausted = False
+                    is_multi = False
+                    img_list = []
+                    assigned_active.add(chosen_img)
+                else:
+                    chosen_img = ''
+                    img_path = ''
+                    item_status = 'Chờ ảnh mới'
+                    image_exhausted = True
+                    is_multi = False
+                    img_list = []
+                    exhausted_count += 1
 
             queue.append({
                 'id': idx,
@@ -153,9 +182,9 @@ class QueueService:
                 'output_folder': 'outputs',
                 'has_lyrics': True,
                 'is_locked': False,
-                'is_multi_image': False,
+                'is_multi_image': is_multi,
                 'image_count': 10,
-                'image_list': []
+                'image_list': img_list
             })
 
         with cls._lock:
@@ -177,6 +206,7 @@ class QueueService:
             'available_images': preview_samples,
             'queue': serialized,
             'bookmark_stats': updated_stats,
+            'multi_image_default': multi_default,
             'exhausted_warning': exhausted_count > 0,
             'exhausted_item_count': exhausted_count
         }
@@ -196,6 +226,8 @@ class QueueService:
         all_images = ScannerService.scan_all_images(img_folder)
         used_set = ImageBookmarkService.get_used_images(img_folder)
         current_videos = ScannerService.scan_videos(vid_folder)
+
+        multi_default = ConfigService.get_multi_image_default()
 
         with cls._lock:
             existing_queue = cls._session_data.get('queue', [])
@@ -217,19 +249,44 @@ class QueueService:
                     size_mb = round(v_size / (1024 * 1024), 2)
                     fast_dur_s = ScannerService.estimate_fast_duration(v_size)
 
-                    if pool_idx < len(unused_pool):
-                        chosen_img = unused_pool[pool_idx]
-                        pool_idx += 1
-                        img_path = os.path.join(img_folder, chosen_img)
-                        item_status = 'Chờ render'
-                        image_exhausted = False
-                        active_assigned.add(chosen_img)
+                    if multi_default:
+                        default_cnt = 10
+                        if pool_idx + default_cnt <= len(unused_pool):
+                            chosen_batch = unused_pool[pool_idx:pool_idx + default_cnt]
+                            pool_idx += default_cnt
+                            chosen_img = chosen_batch[0]
+                            img_path = os.path.join(img_folder, chosen_img)
+                            item_status = 'Chờ render'
+                            image_exhausted = False
+                            is_multi = True
+                            img_list = chosen_batch
+                            active_assigned.update(chosen_batch)
+                        else:
+                            chosen_img = ''
+                            img_path = ''
+                            item_status = 'Chờ ảnh mới'
+                            image_exhausted = True
+                            is_multi = True
+                            img_list = []
+                            exhausted_added += 1
                     else:
-                        chosen_img = ''
-                        img_path = ''
-                        item_status = 'Chờ ảnh mới'
-                        image_exhausted = True
-                        exhausted_added += 1
+                        if pool_idx < len(unused_pool):
+                            chosen_img = unused_pool[pool_idx]
+                            pool_idx += 1
+                            img_path = os.path.join(img_folder, chosen_img)
+                            item_status = 'Chờ render'
+                            image_exhausted = False
+                            is_multi = False
+                            img_list = []
+                            active_assigned.add(chosen_img)
+                        else:
+                            chosen_img = ''
+                            img_path = ''
+                            item_status = 'Chờ ảnh mới'
+                            image_exhausted = True
+                            is_multi = False
+                            img_list = []
+                            exhausted_added += 1
 
                     new_item = {
                         'id': max_id,
@@ -245,9 +302,9 @@ class QueueService:
                         'output_folder': 'outputs',
                         'has_lyrics': True,
                         'is_locked': False,
-                        'is_multi_image': False,
+                        'is_multi_image': is_multi,
                         'image_count': 10,
-                        'image_list': []
+                        'image_list': img_list
                     }
                     existing_queue.append(new_item)
                     new_items_added += 1
@@ -276,6 +333,7 @@ class QueueService:
             'new_items_added': new_items_added,
             'active_item_id': active_item_id,
             'bookmark_stats': stats,
+            'multi_image_default': multi_default,
             'exhausted_warning': any_exhausted or exhausted_added > 0
         }
 
@@ -440,6 +498,193 @@ class QueueService:
                     }
 
         return False, 'Không tìm thấy video trong hàng đợi!', {}
+
+    @classmethod
+    def toggle_all_multi_image(cls, enabled: bool) -> Tuple[bool, Optional[str], Dict[str, Any]]:
+        """
+        Enables or disables multi-image mode across ALL unlocked non-rendering items in one pass,
+        persists the global setting into config.json, and guarantees zero duplicate image assignments
+        across the queue or against persistent image bookmark history.
+        """
+        target_enabled = bool(enabled)
+        saved_default = ConfigService.set_multi_image_default(target_enabled)
+
+        img_folder, _ = cls.get_session_folders()
+        if not img_folder or not os.path.isdir(img_folder):
+            cfg_img, _ = ConfigService.get_configured_folders()
+            img_folder = cfg_img
+
+        all_images: List[str] = []
+        used_set: Set[str] = set()
+        if img_folder and os.path.isdir(img_folder):
+            all_images = ScannerService.scan_all_images(img_folder)
+            used_set = ImageBookmarkService.get_used_images(img_folder)
+
+        with cls._lock:
+            queue = cls._session_data.get('queue', [])
+            if not queue or not img_folder or not os.path.isdir(img_folder):
+                stats = (
+                    ImageBookmarkService.get_stats(img_folder, all_images=all_images)
+                    if img_folder and os.path.isdir(img_folder)
+                    else {}
+                )
+                return True, None, {
+                    'multi_image_default': saved_default,
+                    'updated_count': 0,
+                    'skipped_locked_count': 0,
+                    'exhausted_count': 0,
+                    'exhausted_warning': False,
+                    'message': (
+                        f"Đã {'bật' if saved_default else 'tắt'} chế độ nhiều ảnh mặc định cho các lần mở sau."
+                    ),
+                    'queue': cls.serialize_queue_for_client(queue),
+                    'bookmark_stats': stats
+                }
+
+            all_images_set = set(all_images)
+            locked_assigned: Set[str] = set()
+            skipped_locked_count = 0
+            unlocked_items: List[Dict[str, Any]] = []
+
+            for item in queue:
+                if item.get('is_locked') or item.get('status') in ('Hoàn thành', 'Đang render'):
+                    skipped_locked_count += 1
+                    if item.get('status') == 'Đang render':
+                        if item.get('image_name'):
+                            locked_assigned.add(item['image_name'])
+                        for fn in (item.get('image_list') or []):
+                            if fn:
+                                locked_assigned.add(fn)
+                    continue
+                unlocked_items.append(item)
+
+            # Clear prefetch caches on unlocked items so stale visual canvases are never reused
+            from services.render_pipeline import render_pipeline
+            for item in unlocked_items:
+                render_pipeline.clear_prefetch(item['id'])
+
+            assigned_now: Set[str] = set()
+            items_needing_allocation: List[Dict[str, Any]] = []
+            updated_count = 0
+            exhausted_count = 0
+
+            # Pass 1: Keep already-conforming valid non-duplicate assignments intact
+            for item in unlocked_items:
+                cnt = max(2, int(item.get('image_count', 10)))
+                if target_enabled:
+                    existing_list = [fn for fn in (item.get('image_list') or []) if fn in all_images_set]
+                    if (
+                        item.get('is_multi_image')
+                        and len(existing_list) >= cnt
+                        and not any((fn in used_set or fn in assigned_now) for fn in existing_list[:cnt])
+                    ):
+                        chosen_batch = existing_list[:cnt]
+                        item['image_list'] = chosen_batch
+                        item['image_name'] = chosen_batch[0]
+                        item['image_path'] = os.path.join(img_folder, chosen_batch[0])
+                        item['is_multi_image'] = True
+                        item['image_exhausted'] = False
+                        if item.get('status') == 'Chờ ảnh mới':
+                            item['status'] = 'Chờ render'
+                        assigned_now.update(chosen_batch)
+                        updated_count += 1
+                        continue
+                else:
+                    existing_single = item.get('image_name', '')
+                    if (
+                        existing_single
+                        and existing_single in all_images_set
+                        and existing_single not in used_set
+                        and existing_single not in assigned_now
+                    ):
+                        item['image_list'] = []
+                        item['image_name'] = existing_single
+                        item['image_path'] = os.path.join(img_folder, existing_single)
+                        item['is_multi_image'] = False
+                        item['image_exhausted'] = False
+                        if item.get('status') == 'Chờ ảnh mới':
+                            item['status'] = 'Chờ render'
+                        assigned_now.add(existing_single)
+                        updated_count += 1
+                        continue
+
+                items_needing_allocation.append(item)
+
+            # Build fresh shuffled unused pool excluding bookmarks + preserved assignments
+            blocked = used_set | assigned_now | locked_assigned
+            unused_pool = [img for img in all_images if img not in blocked]
+            random.shuffle(unused_pool)
+            pool_idx = 0
+
+            # Pass 2: Allocate clean unique batches or singles for remaining unlocked items
+            for item in items_needing_allocation:
+                if target_enabled:
+                    cnt = max(2, int(item.get('image_count', 10)))
+                    if pool_idx + cnt <= len(unused_pool):
+                        chosen_batch = unused_pool[pool_idx:pool_idx + cnt]
+                        pool_idx += cnt
+                        item['image_list'] = chosen_batch
+                        item['image_name'] = chosen_batch[0]
+                        item['image_path'] = os.path.join(img_folder, chosen_batch[0])
+                        item['is_multi_image'] = True
+                        item['image_exhausted'] = False
+                        if item.get('status') == 'Chờ ảnh mới':
+                            item['status'] = 'Chờ render'
+                        assigned_now.update(chosen_batch)
+                        updated_count += 1
+                    else:
+                        item['image_list'] = []
+                        item['image_name'] = ''
+                        item['image_path'] = ''
+                        item['is_multi_image'] = True
+                        item['image_exhausted'] = True
+                        item['status'] = 'Chờ ảnh mới'
+                        exhausted_count += 1
+                else:
+                    if pool_idx < len(unused_pool):
+                        chosen_img = unused_pool[pool_idx]
+                        pool_idx += 1
+                        item['image_list'] = []
+                        item['image_name'] = chosen_img
+                        item['image_path'] = os.path.join(img_folder, chosen_img)
+                        item['is_multi_image'] = False
+                        item['image_exhausted'] = False
+                        if item.get('status') == 'Chờ ảnh mới':
+                            item['status'] = 'Chờ render'
+                        assigned_now.add(chosen_img)
+                        updated_count += 1
+                    else:
+                        item['image_list'] = []
+                        item['image_name'] = ''
+                        item['image_path'] = ''
+                        item['is_multi_image'] = False
+                        item['image_exhausted'] = True
+                        item['status'] = 'Chờ ảnh mới'
+                        exhausted_count += 1
+
+            snapshot = list(queue)
+            active_excl = cls._get_active_assigned_unlocked(snapshot)
+
+        stats = ImageBookmarkService.get_stats(img_folder, all_images=all_images, active_exclude=active_excl)
+        msg = (
+            f"Đã bật nhiều ảnh cho {updated_count} video (hết ảnh ở {exhausted_count} video)."
+            if (target_enabled and exhausted_count > 0)
+            else (
+                f"Đã bật nhiều ảnh hàng loạt cho {updated_count} video!"
+                if target_enabled
+                else f"Đã chuyển về 1 ảnh cho {updated_count} video."
+            )
+        )
+        return True, None, {
+            'multi_image_default': saved_default,
+            'updated_count': updated_count,
+            'skipped_locked_count': skipped_locked_count,
+            'exhausted_count': exhausted_count,
+            'exhausted_warning': exhausted_count > 0,
+            'message': msg,
+            'queue': cls.serialize_queue_for_client(snapshot),
+            'bookmark_stats': stats
+        }
 
     @classmethod
     def update_multi_image_count(cls, item_id: int, count: int) -> Tuple[bool, Optional[str], Dict[str, Any]]:
@@ -677,6 +922,17 @@ class QueueService:
             'total_queue_estimate_s': int(round(total_est))
         }
 
+    @staticmethod
+    def _encode_url_path(*parts: str) -> str:
+        segments = []
+        for part in parts:
+            if not part:
+                continue
+            for seg in str(part).replace('\\', '/').split('/'):
+                if seg:
+                    segments.append(quote(seg, safe=''))
+        return '/' + '/'.join(segments)
+
     @classmethod
     def serialize_queue_for_client(cls, queue: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """
@@ -684,25 +940,43 @@ class QueueService:
         adhering to frontend requirements.
         """
         prefetch_map = cls.get_prefetch_map()
-        return [{
-            'id': item['id'],
-            'video_name': item['video_name'],
-            'duration_s': item.get('duration_s', 30.0),
-            'size_mb': item.get('size_mb', 0.0),
-            'image_name': item.get('image_name', ''),
-            'status': item.get('status', 'Chờ render'),
-            'image_exhausted': item.get('image_exhausted', False),
-            'output_file': item.get('output_file', ''),
-            'output_folder': item.get('output_folder', 'outputs/standard'),
-            'quality_tier': item.get('quality_tier', 'standard' if item.get('has_lyrics', True) else 'no_lyrics'),
-            'lyric_source': item.get('lyric_source', ''),
-            'has_lyrics': item.get('has_lyrics', True),
-            'is_locked': item.get('is_locked', item.get('status') == 'Hoàn thành'),
-            'is_multi_image': item.get('is_multi_image', False),
-            'image_count': item.get('image_count', 10),
-            'image_list': item.get('image_list', []),
-            'prefetch_status': prefetch_map.get(item['id'], 'idle')
-        } for item in queue]
+        result = []
+        for item in queue:
+            out_file = item.get('output_file', '')
+            out_folder = item.get('output_folder', 'outputs/standard') or 'outputs/standard'
+            video_url = item.get('video_url', '')
+            download_url = item.get('download_url', '')
+            if out_file and (not video_url or not download_url):
+                video_url = cls._encode_url_path(out_folder, out_file)
+                if out_folder.startswith('outputs/'):
+                    download_url = cls._encode_url_path('download', out_folder.split('/', 1)[1], out_file)
+                elif out_folder == 'outputs-no-lyrics':
+                    download_url = cls._encode_url_path('download', 'no-lyrics', out_file)
+                else:
+                    download_url = cls._encode_url_path('download', out_file)
+
+            result.append({
+                'id': item['id'],
+                'video_name': item['video_name'],
+                'duration_s': item.get('duration_s', 30.0),
+                'size_mb': item.get('size_mb', 0.0),
+                'image_name': item.get('image_name', ''),
+                'status': item.get('status', 'Chờ render'),
+                'image_exhausted': item.get('image_exhausted', False),
+                'output_file': out_file,
+                'output_folder': out_folder,
+                'video_url': video_url,
+                'download_url': download_url,
+                'quality_tier': item.get('quality_tier', 'standard' if item.get('has_lyrics', True) else 'no_lyrics'),
+                'lyric_source': item.get('lyric_source', ''),
+                'has_lyrics': item.get('has_lyrics', True),
+                'is_locked': item.get('is_locked', item.get('status') == 'Hoàn thành'),
+                'is_multi_image': item.get('is_multi_image', False),
+                'image_count': item.get('image_count', 10),
+                'image_list': item.get('image_list', []),
+                'prefetch_status': prefetch_map.get(item['id'], 'idle')
+            })
+        return result
 
     @classmethod
     def get_next_pending_item(cls, current_item_id: int) -> Optional[Dict[str, Any]]:

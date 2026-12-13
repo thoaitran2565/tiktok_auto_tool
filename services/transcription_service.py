@@ -94,12 +94,12 @@ class TranscriptionService:
         return cls._cached_model, cls.get_engine_type()
 
     @classmethod
-    def transcribe(cls, video_path: str, model_name: str = "small") -> str:
+    def transcribe(cls, audio_or_video_path: str, model_name: str = "small") -> str:
         """
-        Transcribes the video audio using the warm in-memory model without reading from disk.
+        Transcribes a separated vocal WAV, audio file, or video file using the warm in-memory model.
         """
-        if not os.path.exists(video_path):
-            print(f"❌ [TranscriptionService] Không tìm thấy video: {video_path}")
+        if not os.path.exists(audio_or_video_path):
+            print(f"❌ [TranscriptionService] Không tìm thấy file âm thanh/video: {audio_or_video_path}")
             return ""
 
         if not cls.is_warmed() or cls._cached_model_name != model_name:
@@ -112,10 +112,10 @@ class TranscriptionService:
         with cls._lock:
             t0 = time.time()
             if cls._engine_type == "faster_whisper":
-                segments, info = cls._cached_model.transcribe(video_path, beam_size=1, language="vi", task="transcribe")
+                segments, info = cls._cached_model.transcribe(audio_or_video_path, beam_size=1, language="vi", task="transcribe")
                 text = " ".join([seg.text for seg in segments]).strip()
             else:
-                result = cls._cached_model.transcribe(video_path, task="transcribe", verbose=False)
+                result = cls._cached_model.transcribe(audio_or_video_path, task="transcribe", verbose=False)
                 text = result.get("text", "").strip()
 
             elapsed = time.time() - t0

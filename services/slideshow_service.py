@@ -1,7 +1,7 @@
 import os
 from typing import List, Tuple
 import numpy as np
-from PIL import Image, ImageEnhance
+from PIL import Image, ImageEnhance, ImageFilter
 from moviepy import ImageClip, CompositeVideoClip
 
 
@@ -30,6 +30,9 @@ class SlideshowService:
             new_h = int(round(img_h * (target_w / img_w)))
 
         resized = pil_img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+        if new_w > img_w or new_h > img_h:
+            resized = resized.filter(ImageFilter.UnsharpMask(radius=1.0, percent=40, threshold=3))
+
         left = max(0, (new_w - target_w) // 2)
         top = max(0, (new_h - target_h) // 2)
         cropped = resized.crop((left, top, left + target_w, top + target_h))

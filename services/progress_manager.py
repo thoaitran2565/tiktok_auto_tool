@@ -4,17 +4,19 @@ from typing import Dict, Any, Optional, List
 
 # Centralized stage definition: ID, Vietnamese display label, order, estimated percentage weight
 DEFAULT_STAGES = [
-    {"id": "audio_extraction", "label": "Trích xuất âm thanh", "order": 1, "weight": 10},
-    {"id": "speech_transcription", "label": "Nhận diện giọng nói (Whisper)", "order": 2, "weight": 30},
-    {"id": "lyric_refinement", "label": "Làm sạch lời bài hát AI", "order": 3, "weight": 20},
-    {"id": "visual_generation", "label": "Tạo hình ảnh & lyrics trong suốt", "order": 4, "weight": 10},
-    {"id": "media_encoding", "label": "Ghép video & mã hóa MP4", "order": 5, "weight": 25},
-    {"id": "finalization", "label": "Xác thực & dọn dẹp", "order": 6, "weight": 5},
+    {"id": "audio_extraction", "label": "Trích xuất âm thanh", "order": 1, "weight": 8},
+    {"id": "vocal_separation", "label": "Tách giọng hát (Vocal)", "order": 2, "weight": 12},
+    {"id": "speech_transcription", "label": "Nhận diện giọng nói (Whisper)", "order": 3, "weight": 25},
+    {"id": "lyric_refinement", "label": "Làm sạch lời bài hát AI", "order": 4, "weight": 15},
+    {"id": "visual_generation", "label": "Tạo hình ảnh & lyrics trong suốt", "order": 5, "weight": 10},
+    {"id": "media_encoding", "label": "Ghép video & mã hóa MP4", "order": 6, "weight": 25},
+    {"id": "finalization", "label": "Xác thực & dọn dẹp", "order": 7, "weight": 5},
 ]
 
 STAGE_CEILINGS = {
-    "audio_extraction": 10,
-    "speech_transcription": 40,
+    "audio_extraction": 8,
+    "vocal_separation": 20,
+    "speech_transcription": 45,
     "lyric_refinement": 60,
     "visual_generation": 70,
     "media_encoding": 95,

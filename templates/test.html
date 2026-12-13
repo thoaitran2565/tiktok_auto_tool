@@ -541,6 +541,9 @@
                 <button id="reloadBtn" class="btn btn-secondary" onclick="scanVideos()" title="Quét lại thư mục video">
                     <i class="fa-solid fa-rotate-right"></i> <span>Làm Mới</span>
                 </button>
+                <a href="/test" class="btn btn-outline" title="Quay về Trung Tâm Kiểm Thử">
+                    <i class="fa-solid fa-flask-vial"></i> <span>Test Hub</span>
+                </a>
                 <a href="/" class="btn btn-outline" title="Chuyển sang trang tạo video chính">
                     <i class="fa-solid fa-film"></i> <span>Trang Render Chính</span>
                 </a>
@@ -854,7 +857,7 @@
 
             const resCol = document.getElementById(`result-col-${id}`);
             if (resCol) {
-                resCol.innerHTML = '<span style="color: #818cf8; font-size: 12px;"><i class="fa-solid fa-spinner fa-spin"></i> Đang nhận diện Whisper & AI...</span>';
+                resCol.innerHTML = '<span style="color: #818cf8; font-size: 12px;"><i class="fa-solid fa-spinner fa-spin"></i> Đang tách vocal, nhận diện Whisper & AI...</span>';
             }
 
             try {
@@ -873,13 +876,18 @@
                     item.quality_tier = data.quality_tier || (data.has_lyrics ? 'standard' : 'no_lyrics');
                     item.first_line = data.first_line || '';
                     item.processing_time_s = data.processing_time_s || 0.0;
+                    item.vocal_backend = data.vocal_backend || '';
+                    item.vocal_separation_s = data.vocal_separation_s || 0.0;
 
                     if (badge) {
                         badge.className = 'status-badge status-done';
                         badge.innerHTML = '<i class="fa-solid fa-circle-check"></i> Hoàn thành';
                     }
                     const procEl = document.getElementById(`proc-time-${id}`);
-                    if (procEl) procEl.innerText = `Xử lý trong: ${item.processing_time_s}s`;
+                    if (procEl) {
+                        const vocNote = item.vocal_backend ? ` • Tách vocal: ${item.vocal_separation_s}s` : '';
+                        procEl.innerText = `Xử lý trong: ${item.processing_time_s}s${vocNote}`;
+                    }
 
                     if (resCol) {
                         const badgeHtml = getSourceBadge(item.lyric_source, item.quality_tier);

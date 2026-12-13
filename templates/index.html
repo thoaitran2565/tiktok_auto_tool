@@ -1235,6 +1235,63 @@
             background: var(--primary);
             color: #fff;
         }
+
+        /* Batch Multi-Image Master Control */
+        .batch-multi-control {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            padding: 5px 12px;
+            border-radius: 999px;
+            background: rgba(99, 102, 241, 0.14);
+            border: 1px solid rgba(99, 102, 241, 0.35);
+            color: #c7d2fe;
+            font-size: 12px;
+            font-weight: 600;
+            cursor: pointer;
+            transition: all 0.2s ease;
+            user-select: none;
+        }
+
+        .batch-multi-control:hover:not(:disabled) {
+            background: rgba(99, 102, 241, 0.25);
+            border-color: rgba(129, 140, 248, 0.65);
+        }
+
+        .batch-multi-control.active {
+            background: rgba(16, 185, 129, 0.18);
+            border-color: rgba(52, 211, 153, 0.55);
+            color: #6ee7b7;
+        }
+
+        .batch-multi-control:disabled {
+            opacity: 0.65;
+            cursor: not-allowed;
+        }
+
+        /* Batch Render Completion Toast Banner */
+        .batch-done-toast {
+            position: fixed;
+            bottom: 24px;
+            right: 24px;
+            z-index: 2500;
+            display: none;
+            align-items: flex-start;
+            gap: 12px;
+            max-width: 400px;
+            padding: 14px 16px;
+            border-radius: 14px;
+            background: linear-gradient(135deg, rgba(15, 23, 42, 0.96) 0%, rgba(6, 78, 59, 0.92) 100%);
+            border: 1px solid rgba(52, 211, 153, 0.55);
+            box-shadow: 0 18px 40px rgba(0, 0, 0, 0.55);
+            color: #ecfdf5;
+            animation: slideUpToast 0.25s ease-out;
+        }
+
+        @keyframes slideUpToast {
+            from { opacity: 0; transform: translateY(16px); }
+            to { opacity: 1; transform: translateY(0); }
+        }
     </style>
 </head>
 
@@ -1257,7 +1314,7 @@
                     <i class="fa-solid fa-rotate-right"></i> <span>Làm Mới</span>
                 </button>
                 <a href="/test" class="btn btn-outline" style="border-color: rgba(99, 102, 241, 0.4); color: #a5b4fc;">
-                    <i class="fa-solid fa-flask"></i> <span>Test Lyrics</span>
+                    <i class="fa-solid fa-flask"></i> <span>Test</span>
                 </a>
                 <a href="/manage" class="btn btn-outline">
                     <i class="fa-solid fa-list-check"></i> <span>Quản Lý Video</span>
@@ -1350,7 +1407,12 @@
                     <span><i class="fa-solid fa-hourglass-half" style="color: var(--warning);"></i> Chờ xử lý: <strong
                             id="summaryPending">0</strong></span>
                 </div>
-                <div>
+                <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+                    <button id="batchMultiToggleBtn" type="button" class="batch-multi-control" onclick="toggleAllMultiImage()"
+                        title="Bật hoặc tắt chế độ nhiều ảnh cho toàn bộ hàng đợi và lưu mặc định cho các lần mở sau">
+                        <i id="batchMultiToggleIcon" class="fa-solid fa-images"></i>
+                        <span id="batchMultiToggleText">Nhiều ảnh hàng loạt: Tắt</span>
+                    </button>
                     <span id="queueEtaBadge" class="eta-badge">
                         <i class="fa-solid fa-bolt"></i> Dự đoán tổng: <strong id="summaryEtaText">Đang tính...</strong>
                     </span>
@@ -1383,16 +1445,35 @@
         </div>
     </div>
 
+    <!-- Toast Thông báo hoàn tất render toàn bộ hàng đợi -->
+    <div id="batchDoneToast" class="batch-done-toast" role="status" aria-live="polite">
+        <i class="fa-solid fa-circle-check" style="color: #34d399; font-size: 20px; margin-top: 2px;"></i>
+        <div style="flex: 1;">
+            <div style="font-weight: 700; font-size: 13px; color: #fff; margin-bottom: 4px;">Đã render hoàn tất toàn bộ video!</div>
+            <div id="batchDoneToastDetail" style="font-size: 12px; color: #d1fae5; line-height: 1.45; margin-bottom: 8px;"></div>
+            <div style="display: flex; gap: 8px; align-items: center;">
+                <a href="/manage" class="btn btn-sm" style="background: rgba(16, 185, 129, 0.28); color: #6ee7b7; border: 1px solid rgba(52, 211, 153, 0.45); text-decoration: none; font-size: 11px; padding: 4px 10px;">
+                    <i class="fa-solid fa-list-check"></i> Xem Kết Quả
+                </a>
+                <button type="button" class="btn btn-secondary btn-sm" onclick="dismissBatchDoneToast()" style="padding: 4px 10px; font-size: 11px;">Đóng</button>
+            </div>
+        </div>
+    </div>
+
     <script>
         let rawQueueData = [];
         let availableImages = [];
         let predictionsMap = {};
         let isRunning = false;
         let pollInterval = null;
+        let batchMultiEnabled = false;
+        let isTogglingBatchMulti = false;
+        let batchManualStop = false;
 
         const STAGE_DEFS = [
-            { id: "audio_extraction", label: "Trích xuất âm thanh", ceiling: 10 },
-            { id: "speech_transcription", label: "Nhận diện giọng nói (Whisper)", ceiling: 40 },
+            { id: "audio_extraction", label: "Trích xuất âm thanh", ceiling: 8 },
+            { id: "vocal_separation", label: "Tách giọng hát (Vocal)", ceiling: 20 },
+            { id: "speech_transcription", label: "Nhận diện giọng nói (Whisper)", ceiling: 45 },
             { id: "lyric_refinement", label: "Làm sạch lời bài hát AI", ceiling: 60 },
             { id: "visual_generation", label: "Tạo hình ảnh & lyrics", ceiling: 70 },
             { id: "media_encoding", label: "Ghép video & mã hóa MP4", ceiling: 95 },
@@ -1414,9 +1495,76 @@
                         if (selectEl) selectEl.value = data.config.performance_profile;
                         updateProfileBadge(data.config.performance_profile);
                     }
+                    syncBatchMultiToggleUI(Boolean(data.config.multi_image_default), false);
                 }
             } catch (err) { }
         });
+
+        function syncBatchMultiToggleUI(enabled, isLoading = false) {
+            batchMultiEnabled = Boolean(enabled);
+            const btn = document.getElementById('batchMultiToggleBtn');
+            const icon = document.getElementById('batchMultiToggleIcon');
+            const txt = document.getElementById('batchMultiToggleText');
+            if (!btn || !icon || !txt) return;
+
+            btn.disabled = Boolean(isLoading);
+            btn.classList.toggle('active', batchMultiEnabled);
+            if (isLoading) {
+                icon.className = 'fa-solid fa-spinner fa-spin';
+                const total = rawQueueData.filter(x => !x.is_locked && x.status !== 'Hoàn thành').length;
+                txt.innerText = total > 0 ? `Đang áp dụng (${total} video)...` : 'Đang lưu cài đặt...';
+            } else {
+                icon.className = batchMultiEnabled ? 'fa-solid fa-layer-group' : 'fa-solid fa-images';
+                txt.innerText = batchMultiEnabled ? 'Nhiều ảnh hàng loạt: BẬT' : 'Nhiều ảnh hàng loạt: Tắt';
+            }
+        }
+
+        async function toggleAllMultiImage() {
+            if (isTogglingBatchMulti) return;
+            if (isRunning) {
+                alert('Đang render hàng loạt! Vui lòng đợi xong hoặc bấm Dừng Lại trước khi thay đổi hàng loạt.');
+                return;
+            }
+            const nextState = !batchMultiEnabled;
+            isTogglingBatchMulti = true;
+            syncBatchMultiToggleUI(nextState, true);
+
+            try {
+                const res = await fetch('/api/toggle-multi-image-all', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ enabled: nextState })
+                });
+                const data = await res.json();
+                if (data.success) {
+                    if (Array.isArray(data.queue) && data.queue.length > 0) {
+                        rawQueueData = data.queue;
+                        renderQueueTable();
+                        updateQueueSummary();
+                        await fetchPredictions();
+                    }
+                    if (data.bookmark_stats) {
+                        updateBookmarkStatsUI(data.bookmark_stats, Boolean(data.exhausted_warning));
+                    }
+                    const startBtn = document.getElementById('startBtn');
+                    if (startBtn && rawQueueData.length > 0) {
+                        startBtn.disabled = !rawQueueData.some(x => !x.image_exhausted && x.status !== 'Hoàn thành');
+                    }
+                    syncBatchMultiToggleUI(Boolean(data.multi_image_default), false);
+                    if (data.exhausted_warning) {
+                        alert(data.message || 'Một số video chưa đủ ảnh mới để bật nhiều ảnh. Vui lòng Reset lịch sử ảnh hoặc thêm ảnh.');
+                    }
+                } else {
+                    syncBatchMultiToggleUI(!nextState, false);
+                    alert(data.error || 'Không thể bật nhiều ảnh hàng loạt!');
+                }
+            } catch (err) {
+                syncBatchMultiToggleUI(!nextState, false);
+                alert('Lỗi kết nối máy chủ khi bật nhiều ảnh hàng loạt!');
+            } finally {
+                isTogglingBatchMulti = false;
+            }
+        }
 
         function updateBookmarkStatsUI(stats, showExhaustionBanner = false) {
             const banner = document.getElementById('exhaustionAlertBanner');
@@ -1613,6 +1761,7 @@
                 if (data.success) {
                     availableImages = data.available_images;
                     rawQueueData = data.queue;
+                    syncBatchMultiToggleUI(Boolean(data.multi_image_default), false);
                     updateBookmarkStatsUI(data.bookmark_stats, Boolean(data.exhausted_warning));
 
                     // Tự động thu gọn thanh nhập thư mục thành đường dẫn rút gọn
@@ -1811,7 +1960,7 @@
                     </td>
                 `;
 
-                // Cột 3: Tiến độ & Timeline 6 bước
+                // Cột 3: Tiến độ & Timeline 7 bước
                 let currentStatus = item.status;
                 if (item.status === 'Chờ render' && item.prefetch_status === 'ready') {
                     currentStatus = 'Đã nạp trước';
@@ -1835,7 +1984,7 @@
                         </div>
                         <div id="progress-text-${item.id}" style="font-size: 11px; color: var(--text-muted); margin-top: 4px;"></div>
 
-                        <!-- Accordion Timeline chi tiết 6 bước -->
+                        <!-- Accordion Timeline chi tiết 7 bước -->
                         <div id="timeline-${item.id}" class="stage-timeline">
                             ${STAGE_DEFS.map((s, stepIdx) => `
                                 <div class="stage-step ${isCompleted ? 'step-completed' : 'step-pending'}" id="step-${item.id}-${s.id}">
@@ -2575,6 +2724,9 @@
                         updateBookmarkStatsUI(data.bookmark_stats, Boolean(data.exhausted_warning));
                     }
 
+                    if (data.multi_image_default !== undefined) {
+                        syncBatchMultiToggleUI(Boolean(data.multi_image_default), false);
+                    }
                     // Giữ nguyên trạng thái render đang chạy hoặc đã xong
                     const serverQueue = data.queue || [];
                     const localMap = {};
@@ -2588,6 +2740,10 @@
                                 status: (local.status === 'Hoàn thành' || local.status === 'Đang render') ? local.status : srvItem.status,
                                 output_file: local.output_file || srvItem.output_file,
                                 output_folder: local.output_folder || srvItem.output_folder,
+                                video_url: local.video_url || srvItem.video_url,
+                                download_url: local.download_url || srvItem.download_url,
+                                quality_tier: local.quality_tier || srvItem.quality_tier,
+                                lyric_source: local.lyric_source || srvItem.lyric_source,
                                 has_lyrics: local.has_lyrics !== undefined ? local.has_lyrics : srvItem.has_lyrics,
                                 is_locked: local.is_locked || srvItem.is_locked
                             };
@@ -2681,8 +2837,8 @@
                     badge.innerHTML = '<i class="fa-solid fa-bolt" style="color: #fbbf24;"></i> Đã nạp trước';
                     badge.title = 'Đã chuẩn bị trước âm thanh và canvas. Khi bắt đầu sẽ lập tức mã hóa!';
 
-                    // Tự động đánh dấu hoàn thành cho 4 bước đầu trong accordion timeline
-                    ['audio_extraction', 'speech_transcription', 'lyric_refinement', 'visual_generation'].forEach(sId => {
+                    // Tự động đánh dấu hoàn thành cho 5 bước đầu trong accordion timeline
+                    ['audio_extraction', 'vocal_separation', 'speech_transcription', 'lyric_refinement', 'visual_generation'].forEach(sId => {
                         const stepEl = document.getElementById(`step-${iId}-${sId}`);
                         if (stepEl && !stepEl.classList.contains('step-completed')) {
                             stepEl.className = 'stage-step step-completed';
@@ -2745,8 +2901,64 @@
         }
 
         // --- BATCH RENDER & AUTO-SCROLL / ACCORDION AUTO-OPEN ---
+        function dismissBatchDoneToast() {
+            const el = document.getElementById('batchDoneToast');
+            if (el) el.style.display = 'none';
+        }
+
+        function playCompletionChime() {
+            try {
+                const AudioCtx = window.AudioContext || window.webkitAudioContext;
+                if (!AudioCtx) return;
+                const ctx = new AudioCtx();
+                const playTone = (freq, startAt, dur) => {
+                    const osc = ctx.createOscillator();
+                    const gain = ctx.createGain();
+                    osc.type = 'sine';
+                    osc.frequency.setValueAtTime(freq, startAt);
+                    gain.gain.setValueAtTime(0.08, startAt);
+                    gain.gain.exponentialRampToValueAtTime(0.001, startAt + dur);
+                    osc.connect(gain);
+                    gain.connect(ctx.destination);
+                    osc.start(startAt);
+                    osc.stop(startAt + dur);
+                };
+                const now = ctx.currentTime;
+                playTone(587.33, now, 0.18);
+                playTone(880.0, now + 0.14, 0.32);
+            } catch (e) { }
+        }
+
+        function notifyBatchRenderCompleted(completedCount, failedCount) {
+            const toast = document.getElementById('batchDoneToast');
+            const detail = document.getElementById('batchDoneToastDetail');
+            const summaryMsg = failedCount > 0
+                ? `Thành công: ${completedCount} video • Lỗi: ${failedCount} video.`
+                : `Đã render thành công toàn bộ ${completedCount} video trong hàng đợi.`;
+            if (detail) detail.innerText = summaryMsg;
+            if (toast) toast.style.display = 'flex';
+            playCompletionChime();
+
+            if ('Notification' in window && Notification.permission === 'granted') {
+                try {
+                    new Notification('Auto Render Video - Hoàn tất!', {
+                        body: summaryMsg
+                    });
+                } catch (e) { }
+            }
+        }
+
         async function startBatchRender() {
             isRunning = true;
+            batchManualStop = false;
+            dismissBatchDoneToast();
+            let batchCompletedCount = 0;
+            let batchFailedCount = 0;
+
+            if ('Notification' in window && Notification.permission === 'default') {
+                try { Notification.requestPermission().catch(() => {}); } catch (e) { }
+            }
+
             document.getElementById('startBtn').style.display = 'none';
             document.getElementById('stopBtn').style.display = 'inline-flex';
 
@@ -2768,7 +2980,7 @@
                     scrollToActiveRow(rowEl);
                 }
 
-                // Tự động mở chi tiết 6 bước của video đang render
+                // Tự động mở chi tiết 7 bước của video đang render
                 const tl = document.getElementById(`timeline-${item.id}`);
                 const chevron = document.getElementById(`chevron-${item.id}`);
                 if (tl) {
@@ -2787,7 +2999,7 @@
                     badge.innerHTML = '<i class="fa-solid fa-bolt"></i> Nạp nhanh -> Mã hóa FFmpeg...';
                     progressWrapper.style.display = 'block';
                     progressFill.style.width = '70%';
-                    progressText.innerText = 'Dữ liệu B1-4 đã chuẩn bị sẵn! Đang vào mã hóa FFmpeg...';
+                    progressText.innerText = 'Dữ liệu B1-5 (đã tách vocal) sẵn sàng! Đang vào mã hóa FFmpeg...';
                 } else {
                     badge.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Khởi tạo render...';
                     progressWrapper.style.display = 'block';
@@ -2809,6 +3021,7 @@
                     if (pollInterval) clearInterval(pollInterval);
 
                     if (data.success) {
+                        batchCompletedCount += 1;
                         item.status = 'Hoàn thành';
                         item.is_locked = true;
                         item.has_lyrics = data.has_lyrics;
@@ -2839,7 +3052,7 @@
                             imgThumb.title = "Đã render - không thể đổi ảnh";
                         }
 
-                        // Đảm bảo đủ 6/6 bước đều hiển thị tích xanh (khắc phục sót bước 6)
+                        // Đảm bảo đủ 7/7 bước đều hiển thị tích xanh (khắc phục sót bước cuối)
                         STAGE_DEFS.forEach(st => {
                             const stepEl = document.getElementById(`step-${item.id}-${st.id}`);
                             if (stepEl) {
@@ -2882,6 +3095,7 @@
                             </div>
                         `;
                     } else {
+                        batchFailedCount += 1;
                         item.status = 'Lỗi';
                         badge.className = 'status-badge status-error';
                         badge.innerHTML = `<i class="fa-solid fa-circle-exclamation"></i> Lỗi (${data.failing_stage || 'hệ thống'})`;
@@ -2898,6 +3112,7 @@
                     }
                 } catch (err) {
                     if (pollInterval) clearInterval(pollInterval);
+                    batchFailedCount += 1;
                     item.status = 'Lỗi';
                     badge.className = 'status-badge status-error';
                     badge.innerHTML = '<i class="fa-solid fa-triangle-exclamation"></i> Lỗi kết nối';
@@ -2911,6 +3126,7 @@
 
             if (pollInterval) clearInterval(pollInterval);
             const hasRemainingRenderable = rawQueueData.some(x => x.status !== 'Hoàn thành');
+            const hasPendingOrWaitImage = rawQueueData.some(x => x.status === 'Chờ render' || x.status === 'Chờ ảnh mới');
             isRunning = false;
             document.getElementById('startBtn').style.display = 'inline-flex';
             document.getElementById('stopBtn').style.display = 'none';
@@ -2921,9 +3137,14 @@
                 document.getElementById('startBtn').disabled = true;
                 document.getElementById('startBtnText').innerText = 'Đã Render Hoàn Tất';
             }
+
+            if (!batchManualStop && !hasPendingOrWaitImage && (batchCompletedCount > 0 || batchFailedCount > 0)) {
+                notifyBatchRenderCompleted(batchCompletedCount, batchFailedCount);
+            }
         }
 
         function stopBatchRender() {
+            batchManualStop = true;
             isRunning = false;
             if (pollInterval) clearInterval(pollInterval);
             document.getElementById('startBtn').style.display = 'inline-flex';
@@ -2973,7 +3194,29 @@
                     ModalZoomController.init('lightboxPreviewStage', 'lightboxImg', 'lightboxZoomBadge', 'lightboxZoomResetBtn');
                 }, 10);
             } else {
-                bodyEl.innerHTML = `<video controls autoplay playsinline src="${url}"></video>`;
+                const videoEl = document.createElement('video');
+                videoEl.controls = true;
+                videoEl.autoplay = true;
+                videoEl.playsInline = true;
+                videoEl.preload = 'metadata';
+
+                const errorBanner = document.createElement('div');
+                errorBanner.style.cssText = 'display: none; margin-top: 10px; padding: 10px 14px; border-radius: 8px; background: rgba(239, 68, 68, 0.16); border: 1px solid rgba(239, 68, 68, 0.45); color: #fca5a5; font-size: 12px; text-align: left; max-width: 480px;';
+
+                videoEl.onerror = () => {
+                    errorBanner.style.display = 'block';
+                    errorBanner.innerHTML = '<i class="fa-solid fa-circle-exclamation"></i> <strong>Không thể tải hoặc phát video!</strong> File có thể đã bị xóa, rỗng hoặc trình duyệt không đọc được luồng media.';
+                };
+
+                bodyEl.innerHTML = '';
+                bodyEl.appendChild(videoEl);
+                bodyEl.appendChild(errorBanner);
+                videoEl.src = url;
+                videoEl.load();
+                const playPromise = videoEl.play();
+                if (playPromise && typeof playPromise.catch === 'function') {
+                    playPromise.catch(() => {});
+                }
             }
             modal.classList.add('active');
         }
@@ -2985,7 +3228,11 @@
             if (!modal) return;
             if (bodyEl) {
                 const vid = bodyEl.querySelector('video');
-                if (vid) vid.pause();
+                if (vid) {
+                    vid.pause();
+                    vid.removeAttribute('src');
+                    vid.load();
+                }
                 bodyEl.innerHTML = '';
             }
             imagePickerSession = { itemId: null, originalImage: '', candidateImage: '' };

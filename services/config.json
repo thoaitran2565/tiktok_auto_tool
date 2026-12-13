@@ -1,5 +1,6 @@
 {
     "image_folder": "D:\\Ảnh\\Ảnh đã tải",
     "video_folder": "D:\\Code\\tools\\tiktok_auto_render_tool\\outputs\\kho\\Video music",
-    "performance_profile": "max_speed"
+    "performance_profile": "max_speed",
+    "multi_image_default": false
 }
